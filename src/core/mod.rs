@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_RATE_BPS: u64 = 100_000_000_000;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub cleanup_on_exit: bool,
@@ -55,11 +55,13 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitPolicy {
     pub name: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block: bool,
     pub interface: Option<String>,
     pub process_name: Option<String>,
     pub app_path: Option<PathBuf>,
@@ -102,7 +104,7 @@ impl RateLimitPolicy {
                 .into());
             }
 
-            if !self.has_rate() {
+            if !self.has_action() {
                 return Err(ValidationError::MissingRate {
                     policy: self.name.clone(),
                 }
@@ -130,9 +132,13 @@ impl RateLimitPolicy {
     pub fn has_rate(&self) -> bool {
         self.download_bps.is_some() || self.upload_bps.is_some()
     }
+
+    pub fn has_action(&self) -> bool {
+        self.block || self.has_rate()
+    }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Tcp,
@@ -334,6 +340,10 @@ fn default_sample_interval_ms() -> u64 {
     1_000
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_valid_policy_name_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.')
 }
@@ -421,6 +431,7 @@ upload_bps = 10000000
             policies: vec![RateLimitPolicy {
                 name: "Disabled placeholder".to_owned(),
                 enabled: false,
+                block: false,
                 interface: None,
                 process_name: None,
                 app_path: None,

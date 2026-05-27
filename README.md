@@ -8,7 +8,8 @@ monitoring and rate limiting with a native `egui`/`eframe` desktop UI using the
 
 ```sh
 cargo run -- ui
-cargo run -- daemon --once
+cargo run -- daemon --config examples/packet-gate.toml
+cargo run -- clear-limits wlan0
 cargo run -- status
 cargo run -- validate-config examples/packet-gate.toml
 ```
@@ -50,6 +51,29 @@ on Linux, administrator privileges for the future Windows ETW/WFP collector. If
 the OS denies access, the UI shows a platform-specific privileged command with a
 copy button.
 
+## Rate Limiting
+
+Linux rate limiting is implemented through `tc`. Interface-wide `upload_bps`
+uses egress HTB shaping, and `download_bps` uses ingress policing.
+Application-specific limit/block rules are generated from active TCP/UDP socket
+ownership and installed as `flower` filters; the daemon refreshes rules while it
+runs so newly observed app sockets are picked up. Commands are invoked directly
+with argument arrays; no shell strings are executed.
+
+Windows validates policies but reports rate limiting as not implemented until an
+elevated WFP/QoS backend is added.
+
+The UI can start, stop, and show logs for a daemon process that it launched. For
+privileged limiting, start the daemon with elevated privileges using the
+copyable command shown by the UI or run the daemon command from an elevated
+terminal.
+
+Application rows include a search box above the table, a rule indicator
+(`none`, `limited`, or `blocked`), and row actions for `Limit`, `Block`, and
+`Unblock`. On Linux, `Unblock` clears Packet Gate `tc` rules for the app's
+target interface, so other Packet Gate rules on that same interface are cleared
+too. If the UI is not privileged, use the copied unblock command.
+
 ## Minimal Config
 
 ```toml
@@ -57,12 +81,10 @@ cleanup_on_exit = true
 sample_interval_ms = 1000
 
 [[policies]]
-name = "Browser downloads"
+name = "Interface cap"
 enabled = true
 interface = "eth0"
-process_name = "firefox"
-remote_ip = "203.0.113.10"
-remote_port = 443
-protocol = "tcp"
+protocol = "any"
 download_bps = 50000000
+upload_bps = 10000000
 ```

@@ -1,8 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex, OnceLock},
     thread,
     time::Duration,
@@ -22,9 +23,17 @@ use pnet::{
 };
 
 use crate::core::{
-    AppError, ApplicationNetworkUsage, InterfaceCounters, NetworkSnapshot, ProgramKind,
-    RateLimitPolicy, TrafficCounters,
+    AppError, ApplicationNetworkUsage, InterfaceCounters, MAX_RATE_BPS, NetworkSnapshot,
+    ProgramKind, Protocol, RateLimitPolicy, TrafficCounters, validate_interface_name,
 };
+
+const TC: &str = "tc";
+const ROOT_QDISC_HANDLE: &str = "1:";
+const DEFAULT_CLASS_ID: &str = "1:1";
+const DEFAULT_CLASS_MINOR: &str = "1";
+const INGRESS_QDISC_HANDLE: &str = "ffff:";
+const MIN_BURST_BYTES: u64 = 16 * 1024;
+const MAX_BURST_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn collect_counters() -> TrafficCounters {
     let snapshot = collect_network_snapshot();
@@ -95,12 +104,40 @@ pub fn collect_network_snapshot() -> NetworkSnapshot {
     snapshot
 }
 
-pub fn apply_rate_limits(policies: &[RateLimitPolicy]) -> Result<(), AppError> {
-    for policy in policies {
-        policy.validate()?;
+pub fn replace_rate_limits(
+    previous: &[RateLimitPolicy],
+    next: &[RateLimitPolicy],
+) -> Result<(), AppError> {
+    let next_plan = collect_rate_limit_plan(next)?;
+    let interfaces = interfaces_to_clear(previous, &next_plan);
+
+    for interface in interfaces {
+        clear_interface_rate_limit(&interface)?;
+    }
+
+    for (interface, plan) in &next_plan.interfaces {
+        if let Err(error) = apply_interface_rate_limit_plan(interface, plan) {
+            for cleanup_interface in next_plan.interfaces.keys() {
+                let _result = clear_interface_rate_limit(cleanup_interface);
+            }
+            return Err(error);
+        }
     }
 
     Ok(())
+}
+
+pub fn clear_rate_limits(policies: &[RateLimitPolicy]) -> Result<(), AppError> {
+    for interface in policy_interfaces(policies) {
+        clear_interface_rate_limit(&interface)?;
+    }
+
+    Ok(())
+}
+
+pub fn clear_interface_rate_limit_by_name(interface: &str) -> Result<(), AppError> {
+    validate_interface_name(interface)?;
+    clear_interface_rate_limit(interface)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -217,11 +254,635 @@ struct ApplicationAccumulator {
     upload_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct InterfaceLimit {
+    block: bool,
+    download_bps: Option<u64>,
+    upload_bps: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct RateLimitPlan {
+    interfaces: BTreeMap<String, InterfacePlan>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct InterfacePlan {
+    interface_limit: InterfaceLimit,
+    app_rules: Vec<AppLimitRule>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AppLimitRule {
+    name: String,
+    block: bool,
+    download_bps: Option<u64>,
+    upload_bps: Option<u64>,
+    flows: Vec<SocketFlow>,
+}
+
 #[derive(Clone)]
 struct ProcessInfo {
     name: String,
     program_kind: ProgramKind,
     app_path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+fn collect_interface_limits(
+    policies: &[RateLimitPolicy],
+) -> Result<BTreeMap<String, InterfaceLimit>, AppError> {
+    Ok(collect_rate_limit_plan(policies)?
+        .interfaces
+        .into_iter()
+        .map(|(interface, plan)| (interface, plan.interface_limit))
+        .collect())
+}
+
+fn collect_rate_limit_plan(policies: &[RateLimitPolicy]) -> Result<RateLimitPlan, AppError> {
+    let mut plan = RateLimitPlan::default();
+    let process_scan = if policies
+        .iter()
+        .any(|policy| policy.enabled && is_process_aware_policy(policy))
+    {
+        let socket_table = read_socket_table();
+        Some(read_processes_with_sockets(&socket_table))
+    } else {
+        None
+    };
+
+    for policy in policies {
+        policy.validate()?;
+        if !policy.enabled {
+            continue;
+        }
+
+        validate_linux_rate_limit_policy(policy)?;
+
+        let Some(interface) = &policy.interface else {
+            continue;
+        };
+        let interface_plan = plan.interfaces.entry(interface.clone()).or_default();
+
+        if is_process_aware_policy(policy) {
+            if let Some(process_scan) = &process_scan {
+                interface_plan
+                    .app_rules
+                    .push(build_app_limit_rule(policy, process_scan));
+            }
+        } else {
+            interface_plan.interface_limit.block |= policy.block;
+            interface_plan.interface_limit.download_bps = stricter_rate(
+                interface_plan.interface_limit.download_bps,
+                policy.download_bps,
+            );
+            interface_plan.interface_limit.upload_bps =
+                stricter_rate(interface_plan.interface_limit.upload_bps, policy.upload_bps);
+        }
+    }
+
+    Ok(plan)
+}
+
+fn is_process_aware_policy(policy: &RateLimitPolicy) -> bool {
+    policy.process_name.is_some()
+        || policy.app_path.is_some()
+        || policy.remote_ip.is_some()
+        || policy.remote_port.is_some()
+        || matches!(policy.protocol, Some(Protocol::Tcp | Protocol::Udp))
+}
+
+fn build_app_limit_rule(policy: &RateLimitPolicy, process_scan: &ProcessScan) -> AppLimitRule {
+    let mut flows = Vec::new();
+
+    for (flow, owner_key) in &process_scan.flow_owners {
+        let Some(application) = process_scan.applications.get(owner_key) else {
+            continue;
+        };
+        if policy_matches_application(policy, application) && policy_matches_flow(policy, flow) {
+            push_unique_flow(&mut flows, *flow);
+        }
+    }
+
+    AppLimitRule {
+        name: policy.name.clone(),
+        block: policy.block,
+        download_bps: policy.download_bps,
+        upload_bps: policy.upload_bps,
+        flows,
+    }
+}
+
+fn push_unique_flow(flows: &mut Vec<SocketFlow>, flow: SocketFlow) {
+    if !flows.contains(&flow) {
+        flows.push(flow);
+    }
+}
+
+fn policy_matches_application(
+    policy: &RateLimitPolicy,
+    application: &ApplicationAccumulator,
+) -> bool {
+    if let Some(process_name) = &policy.process_name
+        && process_name != &application.name
+    {
+        return false;
+    }
+
+    if let Some(app_path) = &policy.app_path
+        && application.app_path.as_ref() != Some(app_path)
+    {
+        return false;
+    }
+
+    policy.process_name.is_some() || policy.app_path.is_some()
+}
+
+fn policy_matches_flow(policy: &RateLimitPolicy, flow: &SocketFlow) -> bool {
+    if let Some(protocol) = policy.protocol {
+        match (protocol, flow.protocol) {
+            (Protocol::Tcp | Protocol::Any, TransportProtocol::Tcp)
+            | (Protocol::Udp | Protocol::Any, TransportProtocol::Udp) => {}
+            _ => return false,
+        }
+    }
+
+    if let Some(remote_ip) = policy.remote_ip
+        && flow.remote.map(|remote| remote.ip) != Some(remote_ip)
+    {
+        return false;
+    }
+
+    if let Some(remote_port) = policy.remote_port
+        && flow.remote.map(|remote| remote.port) != Some(remote_port)
+    {
+        return false;
+    }
+
+    true
+}
+
+fn validate_linux_rate_limit_policy(policy: &RateLimitPolicy) -> Result<(), AppError> {
+    if policy.interface.is_none() {
+        return Err(AppError::Runtime(format!(
+            "rate limit policy {:?} must set interface for Linux tc limiting",
+            policy.name
+        )));
+    }
+
+    if matches!(policy.protocol, Some(Protocol::Icmp)) {
+        return Err(AppError::Runtime(format!(
+            "rate limit policy {:?} uses icmp; Linux app-specific limiting currently supports tcp, udp, and any",
+            policy.name
+        )));
+    }
+
+    if (policy.remote_ip.is_some() || policy.remote_port.is_some())
+        && policy.process_name.is_none()
+        && policy.app_path.is_none()
+    {
+        return Err(AppError::Runtime(format!(
+            "rate limit policy {:?} uses remote selectors without an app target",
+            policy.name
+        )));
+    }
+
+    if matches!(policy.protocol, Some(Protocol::Tcp | Protocol::Udp))
+        && policy.process_name.is_none()
+        && policy.app_path.is_none()
+    {
+        return Err(AppError::Runtime(format!(
+            "rate limit policy {:?} uses protocol selectors without an app target",
+            policy.name
+        )));
+    }
+
+    Ok(())
+}
+
+fn stricter_rate(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }
+}
+
+fn interfaces_to_clear(
+    previous: &[RateLimitPolicy],
+    next_plan: &RateLimitPlan,
+) -> BTreeSet<String> {
+    policy_interfaces(previous)
+        .into_iter()
+        .chain(next_plan.interfaces.keys().cloned())
+        .collect()
+}
+
+fn policy_interfaces(policies: &[RateLimitPolicy]) -> BTreeSet<String> {
+    policies
+        .iter()
+        .filter(|policy| policy.enabled)
+        .filter_map(|policy| policy.interface.clone())
+        .collect()
+}
+
+fn apply_interface_rate_limit_plan(interface: &str, plan: &InterfacePlan) -> Result<(), AppError> {
+    let needs_egress = plan.interface_limit.block
+        || plan.interface_limit.upload_bps.is_some()
+        || plan
+            .app_rules
+            .iter()
+            .any(|rule| rule.block || rule.upload_bps.is_some());
+    let needs_ingress = plan.interface_limit.block
+        || plan.interface_limit.download_bps.is_some()
+        || plan
+            .app_rules
+            .iter()
+            .any(|rule| rule.block || rule.download_bps.is_some());
+
+    if needs_egress {
+        apply_egress_plan(interface, plan)?;
+    }
+
+    if needs_ingress {
+        apply_ingress_plan(interface, plan)?;
+    }
+
+    Ok(())
+}
+
+fn apply_egress_plan(interface: &str, plan: &InterfacePlan) -> Result<(), AppError> {
+    run_tc(vec![
+        "qdisc".to_owned(),
+        "replace".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "root".to_owned(),
+        "handle".to_owned(),
+        ROOT_QDISC_HANDLE.to_owned(),
+        "htb".to_owned(),
+        "default".to_owned(),
+        DEFAULT_CLASS_MINOR.to_owned(),
+    ])?;
+
+    let default_bps = if plan.interface_limit.block {
+        1
+    } else {
+        plan.interface_limit.upload_bps.unwrap_or(MAX_RATE_BPS)
+    };
+    replace_htb_class(interface, DEFAULT_CLASS_ID, default_bps)?;
+
+    if plan.interface_limit.block {
+        add_egress_matchall_drop(interface, 1)?;
+        return Ok(());
+    }
+
+    for (index, rule) in plan.app_rules.iter().enumerate() {
+        add_egress_app_rule(interface, rule, index)?;
+    }
+
+    Ok(())
+}
+
+fn replace_htb_class(interface: &str, class_id: &str, bps: u64) -> Result<(), AppError> {
+    let rate = tc_rate(bps);
+    let burst = tc_burst(bps);
+    run_tc(vec![
+        "class".to_owned(),
+        "replace".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "parent".to_owned(),
+        ROOT_QDISC_HANDLE.to_owned(),
+        "classid".to_owned(),
+        class_id.to_owned(),
+        "htb".to_owned(),
+        "rate".to_owned(),
+        rate.clone(),
+        "ceil".to_owned(),
+        rate,
+        "burst".to_owned(),
+        burst.clone(),
+        "cburst".to_owned(),
+        burst,
+    ])
+}
+
+fn apply_ingress_plan(interface: &str, plan: &InterfacePlan) -> Result<(), AppError> {
+    run_tc(vec![
+        "qdisc".to_owned(),
+        "replace".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "handle".to_owned(),
+        INGRESS_QDISC_HANDLE.to_owned(),
+        "ingress".to_owned(),
+    ])?;
+
+    if plan.interface_limit.block {
+        add_ingress_matchall_drop(interface, 1)?;
+        return Ok(());
+    }
+
+    if let Some(download_bps) = plan.interface_limit.download_bps {
+        add_ingress_matchall_police(interface, 1, download_bps)?;
+    }
+
+    for (index, rule) in plan.app_rules.iter().enumerate() {
+        add_ingress_app_rule(interface, rule, index)?;
+    }
+
+    Ok(())
+}
+
+fn add_egress_app_rule(interface: &str, rule: &AppLimitRule, index: usize) -> Result<(), AppError> {
+    let class_id = app_class_id(index);
+    if !rule.block
+        && let Some(upload_bps) = rule.upload_bps
+    {
+        replace_htb_class(interface, &class_id, upload_bps)?;
+    }
+
+    for (flow_index, flow) in rule.flows.iter().enumerate() {
+        let priority = egress_prio(index, flow_index);
+        if rule.block {
+            add_flower_drop(interface, ROOT_QDISC_HANDLE, priority, flow, "src_port")?;
+        } else if rule.upload_bps.is_some() {
+            add_flower_class(
+                interface,
+                ROOT_QDISC_HANDLE,
+                priority,
+                flow,
+                "src_port",
+                &class_id,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn add_ingress_app_rule(
+    interface: &str,
+    rule: &AppLimitRule,
+    index: usize,
+) -> Result<(), AppError> {
+    for (flow_index, flow) in rule.flows.iter().enumerate() {
+        let priority = ingress_prio(index, flow_index);
+        if rule.block {
+            add_flower_drop(interface, INGRESS_QDISC_HANDLE, priority, flow, "dst_port")?;
+        } else if let Some(download_bps) = rule.download_bps {
+            add_flower_police(
+                interface,
+                INGRESS_QDISC_HANDLE,
+                priority,
+                flow,
+                "dst_port",
+                download_bps,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn add_egress_matchall_drop(interface: &str, prio: u32) -> Result<(), AppError> {
+    run_tc(vec![
+        "filter".to_owned(),
+        "add".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "parent".to_owned(),
+        ROOT_QDISC_HANDLE.to_owned(),
+        "protocol".to_owned(),
+        "all".to_owned(),
+        "prio".to_owned(),
+        prio.to_string(),
+        "matchall".to_owned(),
+        "action".to_owned(),
+        "drop".to_owned(),
+    ])
+}
+
+fn add_ingress_matchall_drop(interface: &str, prio: u32) -> Result<(), AppError> {
+    run_tc(vec![
+        "filter".to_owned(),
+        "add".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "parent".to_owned(),
+        INGRESS_QDISC_HANDLE.to_owned(),
+        "protocol".to_owned(),
+        "all".to_owned(),
+        "prio".to_owned(),
+        prio.to_string(),
+        "matchall".to_owned(),
+        "action".to_owned(),
+        "drop".to_owned(),
+    ])
+}
+
+fn add_ingress_matchall_police(interface: &str, prio: u32, bps: u64) -> Result<(), AppError> {
+    run_tc(vec![
+        "filter".to_owned(),
+        "add".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "parent".to_owned(),
+        INGRESS_QDISC_HANDLE.to_owned(),
+        "protocol".to_owned(),
+        "all".to_owned(),
+        "prio".to_owned(),
+        prio.to_string(),
+        "matchall".to_owned(),
+        "action".to_owned(),
+        "police".to_owned(),
+        "rate".to_owned(),
+        tc_rate(bps),
+        "burst".to_owned(),
+        tc_burst(bps),
+        "conform-exceed".to_owned(),
+        "drop".to_owned(),
+    ])
+}
+
+fn add_flower_class(
+    interface: &str,
+    parent: &str,
+    prio: u32,
+    flow: &SocketFlow,
+    port_field: &str,
+    class_id: &str,
+) -> Result<(), AppError> {
+    let mut args = flower_filter_args(interface, parent, prio, flow, port_field);
+    args.extend(["classid".to_owned(), class_id.to_owned()]);
+    run_tc(args)
+}
+
+fn add_flower_drop(
+    interface: &str,
+    parent: &str,
+    prio: u32,
+    flow: &SocketFlow,
+    port_field: &str,
+) -> Result<(), AppError> {
+    let mut args = flower_filter_args(interface, parent, prio, flow, port_field);
+    args.extend(["action".to_owned(), "drop".to_owned()]);
+    run_tc(args)
+}
+
+fn add_flower_police(
+    interface: &str,
+    parent: &str,
+    prio: u32,
+    flow: &SocketFlow,
+    port_field: &str,
+    bps: u64,
+) -> Result<(), AppError> {
+    let mut args = flower_filter_args(interface, parent, prio, flow, port_field);
+    args.extend([
+        "action".to_owned(),
+        "police".to_owned(),
+        "rate".to_owned(),
+        tc_rate(bps),
+        "burst".to_owned(),
+        tc_burst(bps),
+        "conform-exceed".to_owned(),
+        "drop".to_owned(),
+    ]);
+    run_tc(args)
+}
+
+fn flower_filter_args(
+    interface: &str,
+    parent: &str,
+    prio: u32,
+    flow: &SocketFlow,
+    port_field: &str,
+) -> Vec<String> {
+    vec![
+        "filter".to_owned(),
+        "add".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "parent".to_owned(),
+        parent.to_owned(),
+        "protocol".to_owned(),
+        tc_network_protocol(flow.local.ip).to_owned(),
+        "prio".to_owned(),
+        prio.to_string(),
+        "flower".to_owned(),
+        "ip_proto".to_owned(),
+        tc_transport_protocol(flow.protocol).to_owned(),
+        port_field.to_owned(),
+        flow.local.port.to_string(),
+    ]
+}
+
+fn app_class_id(index: usize) -> String {
+    format!("1:{}", 100 + index)
+}
+
+fn egress_prio(rule_index: usize, flow_index: usize) -> u32 {
+    100 + rule_index as u32 * 1_000 + flow_index as u32
+}
+
+fn ingress_prio(rule_index: usize, flow_index: usize) -> u32 {
+    10_000 + rule_index as u32 * 1_000 + flow_index as u32
+}
+
+fn tc_network_protocol(ip: IpAddr) -> &'static str {
+    match ip {
+        IpAddr::V4(_) => "ip",
+        IpAddr::V6(_) => "ipv6",
+    }
+}
+
+fn tc_transport_protocol(protocol: TransportProtocol) -> &'static str {
+    match protocol {
+        TransportProtocol::Tcp => "tcp",
+        TransportProtocol::Udp => "udp",
+    }
+}
+
+fn clear_interface_rate_limit(interface: &str) -> Result<(), AppError> {
+    run_tc_delete(vec![
+        "qdisc".to_owned(),
+        "delete".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "root".to_owned(),
+    ])?;
+    run_tc_delete(vec![
+        "qdisc".to_owned(),
+        "delete".to_owned(),
+        "dev".to_owned(),
+        interface.to_owned(),
+        "ingress".to_owned(),
+    ])
+}
+
+fn tc_rate(bps: u64) -> String {
+    format!("{bps}bit")
+}
+
+fn tc_burst(bps: u64) -> String {
+    burst_bytes(bps).to_string()
+}
+
+fn burst_bytes(bps: u64) -> u64 {
+    bps.saturating_div(8)
+        .saturating_div(20)
+        .clamp(MIN_BURST_BYTES, MAX_BURST_BYTES)
+}
+
+fn run_tc(args: Vec<String>) -> Result<(), AppError> {
+    let output = Command::new(TC)
+        .args(&args)
+        .output()
+        .map_err(|error| AppError::Runtime(format!("failed to execute {TC}: {error}")))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(tc_error(args, output.status, &output.stderr))
+    }
+}
+
+fn run_tc_delete(args: Vec<String>) -> Result<(), AppError> {
+    let output = Command::new(TC)
+        .args(&args)
+        .output()
+        .map_err(|error| AppError::Runtime(format!("failed to execute {TC}: {error}")))?;
+
+    if output.status.success() || is_absent_qdisc_error(&output.stderr) {
+        Ok(())
+    } else {
+        Err(tc_error(args, output.status, &output.stderr))
+    }
+}
+
+fn tc_error(args: Vec<String>, status: std::process::ExitStatus, stderr: &[u8]) -> AppError {
+    let stderr = String::from_utf8_lossy(stderr);
+    AppError::Runtime(format!(
+        "{TC} {} failed with {status}: {}",
+        args.join(" "),
+        stderr.trim()
+    ))
+}
+
+fn is_absent_qdisc_error(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "cannot find",
+        "cannot delete qdisc with handle of zero",
+        "no such file",
+        "no such qdisc",
+        "invalid argument",
+    ]
+    .iter()
+    .any(|pattern| stderr.contains(pattern))
 }
 
 fn packet_sampler() -> &'static PacketSampler {
@@ -789,9 +1450,12 @@ fn parse_u64(value: &str) -> Option<u64> {
 mod tests {
     use std::{collections::HashMap, net::IpAddr};
 
+    use crate::core::{Protocol, RateLimitPolicy};
+
     use super::{
         Endpoint, PacketTotals, PacketTuple, SocketFlow, TrafficDirection, TransportProtocol,
-        flow_owner, parse_proc_endpoint, parse_proc_ipv6, parse_socket_table,
+        burst_bytes, collect_interface_limits, egress_prio, flow_owner, ingress_prio,
+        is_absent_qdisc_error, parse_proc_endpoint, parse_proc_ipv6, parse_socket_table, tc_rate,
     };
 
     #[test]
@@ -847,5 +1511,82 @@ mod tests {
     #[test]
     fn packet_totals_default_to_zero() {
         assert_eq!(PacketTotals::default().bytes, 0);
+    }
+
+    #[test]
+    fn builds_interface_limits_from_enabled_policies() {
+        let limits = collect_interface_limits(&[
+            RateLimitPolicy {
+                name: "Interface cap".to_owned(),
+                enabled: true,
+                block: false,
+                interface: Some("eth0".to_owned()),
+                process_name: None,
+                app_path: None,
+                remote_ip: None,
+                remote_port: None,
+                protocol: Some(Protocol::Any),
+                download_bps: Some(5_000_000),
+                upload_bps: Some(1_000_000),
+            },
+            RateLimitPolicy {
+                name: "Stricter upload".to_owned(),
+                enabled: true,
+                block: false,
+                interface: Some("eth0".to_owned()),
+                process_name: None,
+                app_path: None,
+                remote_ip: None,
+                remote_port: None,
+                protocol: None,
+                download_bps: None,
+                upload_bps: Some(750_000),
+            },
+        ])
+        .expect("limits");
+
+        let eth0 = limits.get("eth0").expect("eth0 limit");
+        assert_eq!(eth0.download_bps, Some(5_000_000));
+        assert_eq!(eth0.upload_bps, Some(750_000));
+    }
+
+    #[test]
+    fn accepts_process_specific_linux_limits() {
+        let limits = collect_interface_limits(&[RateLimitPolicy {
+            name: "Browser cap".to_owned(),
+            enabled: true,
+            block: false,
+            interface: Some("eth0".to_owned()),
+            process_name: Some("firefox".to_owned()),
+            app_path: None,
+            remote_ip: None,
+            remote_port: None,
+            protocol: None,
+            download_bps: None,
+            upload_bps: Some(1_000_000),
+        }])
+        .expect("process policy should be accepted");
+
+        assert!(limits.contains_key("eth0"));
+    }
+
+    #[test]
+    fn formats_tc_rate_and_burst() {
+        assert_eq!(tc_rate(50_000_000), "50000000bit");
+        assert!(burst_bytes(50_000_000) >= super::MIN_BURST_BYTES);
+    }
+
+    #[test]
+    fn ignores_default_qdisc_delete_error() {
+        assert!(is_absent_qdisc_error(
+            b"Error: Cannot delete qdisc with handle of zero."
+        ));
+    }
+
+    #[test]
+    fn app_filter_priorities_are_unique_per_flow() {
+        assert_ne!(egress_prio(0, 0), egress_prio(0, 1));
+        assert_ne!(ingress_prio(0, 0), ingress_prio(0, 1));
+        assert_ne!(egress_prio(0, 0), egress_prio(1, 0));
     }
 }

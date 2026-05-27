@@ -1,6 +1,12 @@
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -8,7 +14,8 @@ use eframe::egui;
 
 use crate::{
     core::{
-        AppError, ApplicationNetworkUsage, Config, InterfaceCounters, NetworkSnapshot, ProgramKind,
+        AppError, ApplicationNetworkUsage, Config, InterfaceCounters, MAX_RATE_BPS,
+        NetworkSnapshot, ProgramKind, Protocol, RateLimitPolicy,
     },
     daemon,
     ipc::Status,
@@ -18,8 +25,10 @@ use crate::{
 const DEFAULT_UI_SCALE: f32 = 1.15;
 const MIN_UI_SCALE: f32 = 0.8;
 const MAX_UI_SCALE: f32 = 1.8;
+const MAX_DAEMON_LOG_LINES: usize = 300;
+const HEADER_HEIGHT: f32 = 48.0;
+const SIDEBAR_WIDTH: f32 = 360.0;
 
-#[derive(Debug)]
 struct PacketGateApp {
     status: Status,
     config: Config,
@@ -34,11 +43,25 @@ struct PacketGateApp {
     show_system_programs: bool,
     show_elevation_command: bool,
     ui_scale: f32,
+    daemon_process: Option<ManagedDaemon>,
+    daemon_logs: Arc<Mutex<VecDeque<String>>>,
+    selected_application_id: Option<String>,
+    rate_limit_interface: String,
+    rate_limit_download_enabled: bool,
+    rate_limit_upload_enabled: bool,
+    rate_limit_download_mbps: f64,
+    rate_limit_upload_mbps: f64,
+    last_rate_limit_config_path: Option<PathBuf>,
 }
 
 impl Default for PacketGateApp {
     fn default() -> Self {
         let snapshot = platform::collect_network_snapshot();
+        let rate_limit_interface = snapshot
+            .interfaces
+            .first()
+            .map(|interface| interface.name.clone())
+            .unwrap_or_default();
         Self {
             status: daemon::status_snapshot(),
             config: Config::default(),
@@ -56,6 +79,15 @@ impl Default for PacketGateApp {
             show_system_programs: true,
             show_elevation_command: false,
             ui_scale: DEFAULT_UI_SCALE,
+            daemon_process: None,
+            daemon_logs: Arc::new(Mutex::new(VecDeque::new())),
+            selected_application_id: None,
+            rate_limit_interface,
+            rate_limit_download_enabled: true,
+            rate_limit_upload_enabled: true,
+            rate_limit_download_mbps: 50.0,
+            rate_limit_upload_mbps: 10.0,
+            last_rate_limit_config_path: None,
         }
     }
 }
@@ -64,62 +96,81 @@ impl eframe::App for PacketGateApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         apply_pretty_style(ui.ctx());
         ui.ctx().set_zoom_factor(self.ui_scale);
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(22, 24, 26));
+        self.refresh_daemon_process();
 
         if self.last_sample.elapsed() >= self.sample_interval() {
             self.refresh_monitoring();
         }
         ui.ctx().request_repaint_after(self.sample_interval());
 
-        egui::Panel::top("header").show_inside(ui, |ui| {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(29, 32, 34))
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading(egui::RichText::new("Packet Gate").strong().size(22.0));
-                        ui.add_space(6.0);
-                        status_badge(ui, &self.status.platform.to_string(), false);
-                        status_badge(
-                            ui,
-                            if self.status.running {
-                                "daemon running"
-                            } else {
-                                "daemon offline"
-                            },
-                            self.status.running,
-                        );
-                        ui.separator();
-                        ui.label(egui::RichText::new(&self.message).weak());
-                        ui.separator();
-                        self.show_scale_controls(ui);
-                    });
-                });
-        });
+        let app_rect = ui.max_rect();
+        let header_bottom = (app_rect.min.y + HEADER_HEIGHT).min(app_rect.max.y);
+        let header_rect =
+            egui::Rect::from_min_max(app_rect.min, egui::pos2(app_rect.max.x, header_bottom));
+        let body_rect =
+            egui::Rect::from_min_max(egui::pos2(app_rect.min.x, header_bottom), app_rect.max);
+        let sidebar_width = SIDEBAR_WIDTH
+            .min((body_rect.width() * 0.45).max(240.0))
+            .min(body_rect.width());
+        let sidebar_rect = egui::Rect::from_min_max(
+            body_rect.min,
+            egui::pos2(body_rect.min.x + sidebar_width, body_rect.max.y),
+        );
+        let main_rect = egui::Rect::from_min_max(
+            egui::pos2(sidebar_rect.max.x, body_rect.min.y),
+            body_rect.max,
+        );
 
-        egui::Panel::left("filters")
-            .resizable(true)
-            .default_size(320.0)
-            .min_size(280.0)
-            .max_size(440.0)
-            .show_inside(ui, |ui| {
-                section_heading(ui, "Monitor");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search applications")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_user_programs, "User");
-                    let system_label = if self.system_filter_needs_privilege() {
-                        format!("System (needs {})", privilege_label())
-                    } else {
-                        "System".to_owned()
-                    };
-                    ui.checkbox(&mut self.show_system_programs, system_label)
-                        .on_hover_text(
-                            "System process visibility and per-app speeds may require elevated privileges.",
-                        );
+        let mut header_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("header")
+                .max_rect(header_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        header_ui.set_clip_rect(header_rect);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(29, 32, 34))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(&mut header_ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(egui::RichText::new("Packet Gate").strong().size(22.0));
+                    ui.add_space(6.0);
+                    status_badge(ui, &self.status.platform.to_string(), false);
+                    status_badge(
+                        ui,
+                        if self.daemon_is_running() {
+                            "daemon running"
+                        } else {
+                            "daemon offline"
+                        },
+                        self.daemon_is_running(),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new(&self.message).weak());
+                    ui.separator();
+                    self.show_scale_controls(ui);
                 });
+            });
+
+        let mut sidebar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("sidebar")
+                .max_rect(sidebar_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        sidebar_ui.set_clip_rect(sidebar_rect);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(22, 24, 26))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(&mut sidebar_ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.show_rate_limit_controls(ui);
+
+                ui.add_space(16.0);
+                self.show_daemon_controls(ui);
 
                 ui.add_space(16.0);
                 section_heading(ui, "Config");
@@ -169,13 +220,36 @@ impl eframe::App for PacketGateApp {
                 }
             });
 
-        egui::CentralPanel::default_margins().show_inside(ui, |ui| {
-            self.show_totals(ui);
-            ui.add_space(12.0);
-            self.show_interfaces(ui);
-            ui.add_space(16.0);
-            self.show_applications(ui);
-        });
+        ui.painter().vline(
+            sidebar_rect.max.x,
+            body_rect.y_range(),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 69)),
+        );
+
+        let mut main_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("main")
+                .max_rect(main_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        main_ui.set_clip_rect(main_rect);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(22, 24, 26))
+            .inner_margin(egui::Margin::symmetric(10, 10))
+            .show(&mut main_ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.show_totals(ui);
+                ui.add_space(10.0);
+                self.show_interfaces(ui);
+                ui.add_space(12.0);
+                self.show_applications(ui);
+            });
+    }
+}
+
+impl Drop for PacketGateApp {
+    fn drop(&mut self) {
+        self.stop_daemon_process();
     }
 }
 
@@ -207,6 +281,571 @@ impl PacketGateApp {
             .note
             .clone()
             .unwrap_or_else(|| "refreshed".to_owned());
+    }
+
+    fn show_rate_limit_controls(&mut self, ui: &mut egui::Ui) {
+        section_heading(ui, "Rate Limit");
+        self.ensure_rate_limit_interface();
+
+        let selected_application = self.selected_application().cloned();
+        if let Some(application) = &selected_application {
+            ui.label(egui::RichText::new("Selected application").weak());
+            ui.label(egui::RichText::new(&application.name).strong());
+            ui.monospace(format!(
+                "{} | PIDs {} | sockets {}",
+                application.program_kind,
+                format_pids(&application.pids),
+                application.active_sockets
+            ));
+        } else {
+            ui.label(egui::RichText::new("Click an application row to target it.").weak());
+        }
+
+        let app_selected = selected_application.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Limit App"))
+                .on_hover_text("Limit the selected app's currently active and newly observed sockets.")
+                .clicked()
+            {
+                self.apply_selected_application_limit(false);
+            }
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Block App"))
+                .on_hover_text("Drop traffic for the selected app's currently active and newly observed sockets.")
+                .clicked()
+            {
+                self.apply_selected_application_limit(true);
+            }
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Copy Limit Cmd"))
+                .clicked()
+            {
+                self.copy_selected_application_command(ui.ctx(), false);
+            }
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Copy Block Cmd"))
+                .clicked()
+            {
+                self.copy_selected_application_command(ui.ctx(), true);
+            }
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Unblock App"))
+                .on_hover_text("Clear Packet Gate rules on this app's target interface.")
+                .clicked()
+            {
+                self.unblock_selected_application();
+            }
+            if ui
+                .add_enabled(app_selected, egui::Button::new("Copy Unblock Cmd"))
+                .clicked()
+            {
+                self.copy_selected_application_clear_command(ui.ctx());
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Target interface").strong());
+        let interfaces = self
+            .snapshot
+            .interfaces
+            .iter()
+            .map(|interface| interface.name.clone())
+            .collect::<Vec<_>>();
+
+        egui::ComboBox::from_id_salt("rate_limit_interface")
+            .selected_text(if self.rate_limit_interface.is_empty() {
+                "select interface"
+            } else {
+                &self.rate_limit_interface
+            })
+            .show_ui(ui, |ui| {
+                for interface in &interfaces {
+                    ui.selectable_value(
+                        &mut self.rate_limit_interface,
+                        interface.clone(),
+                        interface,
+                    );
+                }
+            });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.rate_limit_download_enabled, "Down");
+            ui.add_enabled(
+                self.rate_limit_download_enabled,
+                egui::DragValue::new(&mut self.rate_limit_download_mbps)
+                    .speed(1.0)
+                    .range(0.1..=100_000.0)
+                    .suffix(" Mbps"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.rate_limit_upload_enabled, "Up");
+            ui.add_enabled(
+                self.rate_limit_upload_enabled,
+                egui::DragValue::new(&mut self.rate_limit_upload_mbps)
+                    .speed(1.0)
+                    .range(0.1..=100_000.0)
+                    .suffix(" Mbps"),
+            );
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button("Apply Interface Limit").clicked() {
+                self.apply_interface_limit_from_ui();
+            }
+            if ui.button("Copy Privileged").clicked() {
+                self.copy_privileged_rate_limit_command(ui.ctx());
+            }
+        });
+
+        if let Some(path) = &self.last_rate_limit_config_path {
+            ui.label(
+                egui::RichText::new(format!("Config: {}", path.display()))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    fn show_daemon_controls(&mut self, ui: &mut egui::Ui) {
+        section_heading(ui, "Daemon");
+        ui.horizontal(|ui| {
+            let running = self.daemon_is_running();
+            if ui
+                .add_enabled(!running, egui::Button::new("Start"))
+                .on_hover_text("Start the local packet-gate daemon process.")
+                .clicked()
+            {
+                self.start_daemon_process();
+            }
+            if ui
+                .add_enabled(running, egui::Button::new("Stop"))
+                .on_hover_text("Stop the daemon process started by this UI.")
+                .clicked()
+            {
+                self.stop_daemon_process();
+            }
+            if ui.button("Status").clicked() {
+                self.refresh_daemon_process();
+                self.message = if self.daemon_is_running() {
+                    "daemon process is running".to_owned()
+                } else {
+                    "daemon process is stopped".to_owned()
+                };
+            }
+        });
+        ui.label(if self.daemon_is_running() {
+            egui::RichText::new("running").color(egui::Color32::from_rgb(124, 207, 186))
+        } else {
+            egui::RichText::new("stopped").weak()
+        });
+
+        ui.add_space(6.0);
+        let logs_text = self.daemon_logs_text();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Logs").strong());
+            if ui
+                .add_enabled(!logs_text.is_empty(), egui::Button::new("Copy Logs"))
+                .clicked()
+            {
+                ui.ctx().copy_text(logs_text.clone());
+                self.message = "daemon logs copied".to_owned();
+            }
+            if ui
+                .add_enabled(!logs_text.is_empty(), egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.clear_daemon_logs();
+            }
+        });
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(18, 21, 23))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 69)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::both()
+                    .max_height(180.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if logs_text.is_empty() {
+                            ui.label(egui::RichText::new("no daemon logs yet").weak());
+                        } else {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&logs_text).monospace())
+                                    .selectable(true)
+                                    .extend(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn daemon_is_running(&self) -> bool {
+        self.daemon_process.is_some() || self.status.running
+    }
+
+    fn start_daemon_process(&mut self) {
+        self.start_daemon_process_with_config(None);
+    }
+
+    fn start_daemon_process_with_config(&mut self, config_path: Option<&Path>) {
+        self.refresh_daemon_process();
+        if self.daemon_process.is_some() {
+            self.message = "daemon process is already running".to_owned();
+            return;
+        }
+
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = format!("failed to locate current executable: {error}");
+                return;
+            }
+        };
+
+        let mut command = Command::new(executable);
+        command.arg("daemon");
+        if let Some(path) = config_path {
+            command.arg("--config").arg(path);
+        }
+
+        let mut child = match command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                self.message = format!("failed to start daemon: {error}");
+                return;
+            }
+        };
+
+        append_daemon_log(
+            &self.daemon_logs,
+            config_path.map_or_else(
+                || "daemon start requested".to_owned(),
+                |path| format!("daemon start requested with config {}", path.display()),
+            ),
+        );
+        if let Some(stdout) = child.stdout.take() {
+            spawn_daemon_log_reader(stdout, "stdout", Arc::clone(&self.daemon_logs));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_daemon_log_reader(stderr, "stderr", Arc::clone(&self.daemon_logs));
+        }
+
+        self.daemon_process = Some(ManagedDaemon { child });
+        self.message = "daemon process started".to_owned();
+    }
+
+    fn stop_daemon_process(&mut self) {
+        let Some(mut daemon) = self.daemon_process.take() else {
+            return;
+        };
+
+        append_daemon_log(&self.daemon_logs, "daemon stop requested".to_owned());
+        match daemon.child.kill() {
+            Ok(()) => match daemon.child.wait() {
+                Ok(status) => {
+                    append_daemon_log(&self.daemon_logs, format!("daemon stopped with {status}"));
+                    self.message = format!("daemon stopped with {status}");
+                }
+                Err(error) => {
+                    append_daemon_log(
+                        &self.daemon_logs,
+                        format!("failed to wait for daemon: {error}"),
+                    );
+                    self.message = format!("failed to wait for daemon: {error}");
+                }
+            },
+            Err(error) => {
+                append_daemon_log(&self.daemon_logs, format!("failed to stop daemon: {error}"));
+                self.message = format!("failed to stop daemon: {error}");
+            }
+        }
+    }
+
+    fn refresh_daemon_process(&mut self) {
+        let finished = match self.daemon_process.as_mut() {
+            Some(daemon) => match daemon.child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            },
+            None => None,
+        };
+
+        match finished {
+            Some(Ok(status)) => {
+                append_daemon_log(&self.daemon_logs, format!("daemon exited with {status}"));
+                self.daemon_process = None;
+                self.message = format!("daemon exited with {status}");
+            }
+            Some(Err(error)) => {
+                append_daemon_log(
+                    &self.daemon_logs,
+                    format!("failed to query daemon: {error}"),
+                );
+                self.daemon_process = None;
+                self.message = format!("failed to query daemon: {error}");
+            }
+            None => {}
+        }
+    }
+
+    fn daemon_logs_text(&self) -> String {
+        self.daemon_logs
+            .lock()
+            .ok()
+            .map(|logs| logs.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+
+    fn clear_daemon_logs(&self) {
+        if let Ok(mut logs) = self.daemon_logs.lock() {
+            logs.clear();
+        }
+    }
+
+    fn selected_application(&self) -> Option<&ApplicationNetworkUsage> {
+        let selected_id = self.selected_application_id.as_deref()?;
+        self.snapshot
+            .applications
+            .iter()
+            .find(|application| application_identity(application) == selected_id)
+    }
+
+    fn select_application(&mut self, application: &ApplicationNetworkUsage) {
+        self.selected_application_id = Some(application_identity(application));
+    }
+
+    fn ensure_rate_limit_interface(&mut self) {
+        if self.rate_limit_interface.is_empty()
+            && let Some(interface) = self.snapshot.interfaces.first()
+        {
+            self.rate_limit_interface = interface.name.clone();
+        }
+    }
+
+    fn apply_interface_limit_from_ui(&mut self) {
+        let path = match self.write_rate_limit_config() {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        if self.daemon_process.is_some() {
+            self.stop_daemon_process();
+        }
+        self.start_daemon_process_with_config(Some(&path));
+    }
+
+    fn apply_selected_application_limit(&mut self, block: bool) {
+        let Some(application) = self.selected_application().cloned() else {
+            self.message = "click an application row before applying an app rule".to_owned();
+            return;
+        };
+        self.apply_application_limit(&application, block);
+    }
+
+    fn apply_application_limit(&mut self, application: &ApplicationNetworkUsage, block: bool) {
+        self.select_application(application);
+        let path = match self.write_application_config(application, block) {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        if self.daemon_process.is_some() {
+            self.stop_daemon_process();
+        }
+        self.start_daemon_process_with_config(Some(&path));
+    }
+
+    fn unblock_selected_application(&mut self) {
+        let Some(application) = self.selected_application().cloned() else {
+            self.message = "click an application row before unblocking an app".to_owned();
+            return;
+        };
+        self.unblock_application(&application);
+    }
+
+    fn unblock_application(&mut self, application: &ApplicationNetworkUsage) {
+        self.select_application(application);
+        let Some(interface) = self.interface_for_application_rule(application) else {
+            self.message =
+                "select the interface that has Packet Gate rules before unblocking".to_owned();
+            return;
+        };
+
+        if self.daemon_process.is_some() {
+            self.stop_daemon_process();
+        }
+
+        append_daemon_log(
+            &self.daemon_logs,
+            format!("clear limits requested for interface {interface}"),
+        );
+        match platform::clear_interface_rate_limit(&interface) {
+            Ok(()) => {
+                self.config
+                    .policies
+                    .retain(|policy| policy.interface.as_deref() != Some(interface.as_str()));
+                if self.config.policies.is_empty() {
+                    self.last_rate_limit_config_path = None;
+                }
+                self.message = format!("cleared Packet Gate rules on {interface}");
+            }
+            Err(error) => {
+                append_daemon_log(
+                    &self.daemon_logs,
+                    format!("failed to clear limits on {interface}: {error}"),
+                );
+                self.message = format!(
+                    "failed to clear limits on {interface}: {error}; copy the unblock command and run it with {}",
+                    privilege_label()
+                );
+            }
+        }
+    }
+
+    fn copy_selected_application_command(&mut self, context: &egui::Context, block: bool) {
+        let path = match self.write_selected_application_config(block) {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        context.copy_text(privileged_daemon_command_text(Some(&path)));
+        self.message = if block {
+            "privileged app block command copied".to_owned()
+        } else {
+            "privileged app rate-limit command copied".to_owned()
+        };
+    }
+
+    fn copy_selected_application_clear_command(&mut self, context: &egui::Context) {
+        let Some(application) = self.selected_application().cloned() else {
+            self.message = "click an application row before copying an unblock command".to_owned();
+            return;
+        };
+        self.copy_application_clear_command(context, &application);
+    }
+
+    fn copy_application_clear_command(
+        &mut self,
+        context: &egui::Context,
+        application: &ApplicationNetworkUsage,
+    ) {
+        self.select_application(application);
+        let Some(interface) = self.interface_for_application_rule(application) else {
+            self.message =
+                "select the interface that has Packet Gate rules before copying".to_owned();
+            return;
+        };
+
+        context.copy_text(privileged_clear_limits_command_text(&interface));
+        self.message = format!("privileged unblock command copied for {interface}");
+    }
+
+    fn copy_privileged_rate_limit_command(&mut self, context: &egui::Context) {
+        let path = match self.write_rate_limit_config() {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        let command = privileged_daemon_command_text(Some(&path));
+        context.copy_text(command);
+        self.message = "privileged rate-limit command copied".to_owned();
+    }
+
+    fn write_rate_limit_config(&mut self) -> Result<PathBuf, String> {
+        let config = build_interface_rate_limit_config(
+            &self.rate_limit_interface,
+            self.config.cleanup_on_exit,
+            self.config.sample_interval_ms,
+            self.rate_limit_download_enabled,
+            self.rate_limit_download_mbps,
+            self.rate_limit_upload_enabled,
+            self.rate_limit_upload_mbps,
+        )?;
+        let text = toml::to_string_pretty(&config)
+            .map_err(|error| format!("failed to serialize rate-limit config: {error}"))?;
+        let path = std::env::temp_dir().join("packet-gate-ui-rate-limit.toml");
+        fs::write(&path, text).map_err(|error| {
+            format!(
+                "failed to write rate-limit config '{}': {error}",
+                path.display()
+            )
+        })?;
+
+        self.config = config;
+        self.last_rate_limit_config_path = Some(path.clone());
+        Ok(path)
+    }
+
+    fn write_selected_application_config(&mut self, block: bool) -> Result<PathBuf, String> {
+        let application = self
+            .selected_application()
+            .cloned()
+            .ok_or_else(|| "click an application row before applying an app rule".to_owned())?;
+        self.write_application_config(&application, block)
+    }
+
+    fn write_application_config(
+        &mut self,
+        application: &ApplicationNetworkUsage,
+        block: bool,
+    ) -> Result<PathBuf, String> {
+        let draft = self.rate_limit_draft(block);
+        let config = build_application_rate_limit_config(application, &draft)?;
+        self.write_generated_config(config, "packet-gate-ui-app-rate-limit.toml")
+    }
+
+    fn rate_limit_draft(&self, block: bool) -> RateLimitDraft {
+        RateLimitDraft {
+            interface: self.rate_limit_interface.clone(),
+            cleanup_on_exit: self.config.cleanup_on_exit,
+            sample_interval_ms: self.config.sample_interval_ms,
+            block,
+            download_enabled: self.rate_limit_download_enabled,
+            download_mbps: self.rate_limit_download_mbps,
+            upload_enabled: self.rate_limit_upload_enabled,
+            upload_mbps: self.rate_limit_upload_mbps,
+        }
+    }
+
+    fn write_generated_config(
+        &mut self,
+        config: Config,
+        filename: &str,
+    ) -> Result<PathBuf, String> {
+        let text = toml::to_string_pretty(&config)
+            .map_err(|error| format!("failed to serialize rate-limit config: {error}"))?;
+        let path = std::env::temp_dir().join(filename);
+        fs::write(&path, text).map_err(|error| {
+            format!(
+                "failed to write rate-limit config '{}': {error}",
+                path.display()
+            )
+        })?;
+
+        self.config = config;
+        self.last_rate_limit_config_path = Some(path.clone());
+        Ok(path)
     }
 
     fn show_totals(&self, ui: &mut egui::Ui) {
@@ -293,6 +932,7 @@ impl PacketGateApp {
         }
         ui.add_space(10.0);
         section_heading(ui, "Applications");
+        self.show_application_filters(ui);
 
         let applications = self
             .filtered_applications()
@@ -313,7 +953,7 @@ impl PacketGateApp {
         egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("applications")
                 .striped(true)
-                .num_columns(8)
+                .num_columns(10)
                 .spacing([18.0, 8.0])
                 .show(ui, |ui| {
                     sort_header(
@@ -323,6 +963,7 @@ impl PacketGateApp {
                         &mut self.sort_column,
                         &mut self.sort_descending,
                     );
+                    ui.strong("Rule");
                     sort_header(
                         ui,
                         "Type",
@@ -366,39 +1007,92 @@ impl PacketGateApp {
                         &mut self.sort_descending,
                     );
                     ui.strong("PIDs");
+                    ui.strong("Actions");
                     ui.end_row();
 
+                    let metering_available = self.snapshot.packet_metering_available;
                     for application in &applications {
-                        ui.label(&application.name);
+                        let identity = application_identity(application);
+                        let selected = self
+                            .selected_application_id
+                            .as_deref()
+                            .is_some_and(|selected| selected == identity.as_str());
+                        if ui.selectable_label(selected, &application.name).clicked() {
+                            self.selected_application_id = Some(identity.clone());
+                        }
+                        let indicator = self.application_policy_indicator(application);
+                        policy_state_badge(ui, &indicator);
                         ui.monospace(application.program_kind.to_string());
                         ui.monospace(format_application_rate(
                             application.download_bps,
-                            self.snapshot.packet_metering_available,
+                            metering_available,
                         ));
                         ui.monospace(format_application_rate(
                             application.upload_bps,
-                            self.snapshot.packet_metering_available,
+                            metering_available,
                         ));
                         ui.add(usage_bar(
                             progress_fraction(application_activity_value(application), max_current),
-                            &format_application_usage(
-                                application,
-                                self.snapshot.packet_metering_available,
-                            ),
+                            &format_application_usage(application, metering_available),
                         ));
                         ui.add(usage_bar(
                             progress_fraction(application_total_bytes(application), max_total),
-                            &format_application_total(
-                                application,
-                                self.snapshot.packet_metering_available,
-                            ),
+                            &format_application_total(application, metering_available),
                         ));
                         ui.monospace(application.active_sockets.to_string());
                         ui.monospace(format_pids(&application.pids));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("Limit")
+                                .on_hover_text("Limit this application's network traffic.")
+                                .clicked()
+                            {
+                                self.apply_application_limit(application, false);
+                            }
+                            if ui
+                                .small_button("Block")
+                                .on_hover_text("Block this application's network traffic.")
+                                .clicked()
+                            {
+                                self.apply_application_limit(application, true);
+                            }
+                            if ui
+                                .add_enabled(
+                                    indicator.state != ApplicationPolicyState::None,
+                                    egui::Button::new("Unblock"),
+                                )
+                                .on_hover_text(
+                                    "Clear Packet Gate rules on this app's target interface.",
+                                )
+                                .clicked()
+                            {
+                                self.unblock_application(application);
+                            }
+                        });
                         ui.end_row();
                     }
                 });
         });
+    }
+
+    fn show_application_filters(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized(
+                [320.0, 30.0],
+                egui::TextEdit::singleline(&mut self.search).hint_text("Search applications"),
+            );
+            ui.checkbox(&mut self.show_user_programs, "User");
+            let system_label = if self.system_filter_needs_privilege() {
+                format!("System (needs {})", privilege_label())
+            } else {
+                "System".to_owned()
+            };
+            ui.checkbox(&mut self.show_system_programs, system_label)
+                .on_hover_text(
+                    "System process visibility and per-app speeds may require elevated privileges.",
+                );
+        });
+        ui.add_space(8.0);
     }
 
     fn filtered_applications(&self) -> Vec<&ApplicationNetworkUsage> {
@@ -430,6 +1124,62 @@ impl PacketGateApp {
         self.snapshot.requires_elevation || !self.snapshot.packet_metering_available
     }
 
+    fn application_policy_indicator(
+        &self,
+        application: &ApplicationNetworkUsage,
+    ) -> ApplicationPolicyIndicator {
+        let mut limited = None;
+        for policy in self
+            .config
+            .policies
+            .iter()
+            .filter(|policy| policy.enabled && policy_targets_application(policy, application))
+        {
+            let detail = policy_rule_detail(policy);
+            if policy.block {
+                return ApplicationPolicyIndicator {
+                    state: ApplicationPolicyState::Blocked,
+                    detail,
+                };
+            }
+            if policy.has_rate() {
+                limited = Some(ApplicationPolicyIndicator {
+                    state: ApplicationPolicyState::Limited,
+                    detail,
+                });
+            }
+        }
+
+        limited.unwrap_or_else(|| ApplicationPolicyIndicator {
+            state: ApplicationPolicyState::None,
+            detail: "No Packet Gate app rule configured.".to_owned(),
+        })
+    }
+
+    fn interface_for_application_rule(
+        &mut self,
+        application: &ApplicationNetworkUsage,
+    ) -> Option<String> {
+        if let Some(interface) = self
+            .config
+            .policies
+            .iter()
+            .filter(|policy| policy.enabled && policy_targets_application(policy, application))
+            .find_map(|policy| policy.interface.as_ref())
+            .filter(|interface| !interface.trim().is_empty())
+        {
+            return Some(interface.trim().to_owned());
+        }
+
+        self.ensure_rate_limit_interface();
+        let interface = self.rate_limit_interface.trim();
+        if interface.is_empty() {
+            None
+        } else {
+            Some(interface.to_owned())
+        }
+    }
+
     fn show_scale_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("UI").weak());
         if ui.button("-").on_hover_text("Smaller UI").clicked() {
@@ -440,6 +1190,22 @@ impl PacketGateApp {
             self.ui_scale = stepped_scale(self.ui_scale, 0.1);
         }
     }
+}
+
+struct ManagedDaemon {
+    child: Child,
+}
+
+#[derive(Clone, Debug)]
+struct RateLimitDraft {
+    interface: String,
+    cleanup_on_exit: bool,
+    sample_interval_ms: u64,
+    block: bool,
+    download_enabled: bool,
+    download_mbps: f64,
+    upload_enabled: bool,
+    upload_mbps: f64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -467,10 +1233,23 @@ enum SortColumn {
     Sockets,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicationPolicyState {
+    None,
+    Limited,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ApplicationPolicyIndicator {
+    state: ApplicationPolicyState,
+    detail: String,
+}
+
 pub fn run() -> Result<(), AppError> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1120.0, 780.0]),
         ..Default::default()
     };
 
@@ -603,6 +1382,166 @@ fn bytes_per_second(previous: u64, current: u64, elapsed_seconds: f64) -> u64 {
     }
 
     ((current - previous) as f64 / elapsed_seconds).round() as u64
+}
+
+fn spawn_daemon_log_reader(
+    stream: impl Read + Send + 'static,
+    label: &'static str,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => append_daemon_log(&logs, format!("{label}: {line}")),
+                Err(error) => {
+                    append_daemon_log(&logs, format!("{label}: failed to read log: {error}"));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn append_daemon_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    if let Ok(mut logs) = logs.lock() {
+        logs.push_back(line);
+        while logs.len() > MAX_DAEMON_LOG_LINES {
+            let _removed = logs.pop_front();
+        }
+    }
+}
+
+fn build_interface_rate_limit_config(
+    interface: &str,
+    cleanup_on_exit: bool,
+    sample_interval_ms: u64,
+    download_enabled: bool,
+    download_mbps: f64,
+    upload_enabled: bool,
+    upload_mbps: f64,
+) -> Result<Config, String> {
+    let interface = interface.trim();
+    if interface.is_empty() {
+        return Err("select a network interface before applying a limit".to_owned());
+    }
+    if !download_enabled && !upload_enabled {
+        return Err("enable at least one download or upload limit".to_owned());
+    }
+
+    let download_bps = if download_enabled {
+        Some(mbps_to_bps("download", download_mbps)?)
+    } else {
+        None
+    };
+    let upload_bps = if upload_enabled {
+        Some(mbps_to_bps("upload", upload_mbps)?)
+    } else {
+        None
+    };
+
+    let config = Config {
+        cleanup_on_exit,
+        sample_interval_ms,
+        policies: vec![RateLimitPolicy {
+            name: "UI interface cap".to_owned(),
+            enabled: true,
+            block: false,
+            interface: Some(interface.to_owned()),
+            process_name: None,
+            app_path: None,
+            remote_ip: None,
+            remote_port: None,
+            protocol: Some(Protocol::Any),
+            download_bps,
+            upload_bps,
+        }],
+    };
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+fn build_application_rate_limit_config(
+    application: &ApplicationNetworkUsage,
+    draft: &RateLimitDraft,
+) -> Result<Config, String> {
+    let interface = draft.interface.trim();
+    if interface.is_empty() {
+        return Err("select a network interface before applying an app rule".to_owned());
+    }
+    if !draft.block && !draft.download_enabled && !draft.upload_enabled {
+        return Err("enable at least one download or upload limit".to_owned());
+    }
+
+    let download_bps = if !draft.block && draft.download_enabled {
+        Some(mbps_to_bps("download", draft.download_mbps)?)
+    } else {
+        None
+    };
+    let upload_bps = if !draft.block && draft.upload_enabled {
+        Some(mbps_to_bps("upload", draft.upload_mbps)?)
+    } else {
+        None
+    };
+    let (process_name, app_path) = application_target(application);
+
+    let config = Config {
+        cleanup_on_exit: draft.cleanup_on_exit,
+        sample_interval_ms: draft.sample_interval_ms,
+        policies: vec![RateLimitPolicy {
+            name: policy_name_for_application(&application.name),
+            enabled: true,
+            block: draft.block,
+            interface: Some(interface.to_owned()),
+            process_name,
+            app_path,
+            remote_ip: None,
+            remote_port: None,
+            protocol: Some(Protocol::Any),
+            download_bps,
+            upload_bps,
+        }],
+    };
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+fn application_target(application: &ApplicationNetworkUsage) -> (Option<String>, Option<PathBuf>) {
+    match &application.app_path {
+        Some(path) => (None, Some(path.clone())),
+        None => (Some(application.name.clone()), None),
+    }
+}
+
+fn policy_name_for_application(name: &str) -> String {
+    let mut sanitized = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(55)
+        .collect::<String>();
+    if sanitized.trim().is_empty() {
+        sanitized = "Application".to_owned();
+    }
+    format!("{sanitized} app rule")
+}
+
+fn mbps_to_bps(label: &str, mbps: f64) -> Result<u64, String> {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return Err(format!("{label} limit must be greater than 0 Mbps"));
+    }
+
+    let bps = (mbps * 1_000_000.0).round();
+    if bps > MAX_RATE_BPS as f64 {
+        return Err(format!("{label} limit must be <= 100 Gbps"));
+    }
+
+    Ok(bps as u64)
 }
 
 fn sort_header(
@@ -808,6 +1747,89 @@ fn application_matches_query(application: &ApplicationNetworkUsage, query: &str)
             .any(|pid| pid.to_string().contains(query))
 }
 
+fn policy_targets_application(
+    policy: &RateLimitPolicy,
+    application: &ApplicationNetworkUsage,
+) -> bool {
+    policy.process_name.as_ref() == Some(&application.name)
+        || policy
+            .app_path
+            .as_ref()
+            .is_some_and(|path| application.app_path.as_ref() == Some(path))
+}
+
+fn policy_rule_detail(policy: &RateLimitPolicy) -> String {
+    let mut parts = Vec::new();
+    if let Some(interface) = &policy.interface {
+        parts.push(format!("interface {interface}"));
+    }
+    if policy.block {
+        parts.push("blocked".to_owned());
+    }
+    if let Some(download_bps) = policy.download_bps {
+        parts.push(format!("down {}", format_bitrate(download_bps)));
+    }
+    if let Some(upload_bps) = policy.upload_bps {
+        parts.push(format!("up {}", format_bitrate(upload_bps)));
+    }
+    if parts.is_empty() {
+        "Configured Packet Gate rule.".to_owned()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+fn format_bitrate(bits_per_second: u64) -> String {
+    const KBPS: f64 = 1_000.0;
+    const MBPS: f64 = KBPS * 1_000.0;
+    const GBPS: f64 = MBPS * 1_000.0;
+
+    let value = bits_per_second as f64;
+    if value >= GBPS {
+        format!("{:.2} Gbps", value / GBPS)
+    } else if value >= MBPS {
+        format!("{:.1} Mbps", value / MBPS)
+    } else if value >= KBPS {
+        format!("{:.1} Kbps", value / KBPS)
+    } else {
+        format!("{bits_per_second} bps")
+    }
+}
+
+fn policy_state_badge(ui: &mut egui::Ui, indicator: &ApplicationPolicyIndicator) {
+    let (text, fill, stroke, text_color) = match indicator.state {
+        ApplicationPolicyState::None => (
+            "none",
+            egui::Color32::from_rgb(38, 43, 46),
+            egui::Color32::from_rgb(70, 79, 83),
+            egui::Color32::from_rgb(174, 184, 188),
+        ),
+        ApplicationPolicyState::Limited => (
+            "limited",
+            egui::Color32::from_rgb(37, 72, 82),
+            egui::Color32::from_rgb(81, 151, 174),
+            egui::Color32::from_rgb(225, 244, 249),
+        ),
+        ApplicationPolicyState::Blocked => (
+            "blocked",
+            egui::Color32::from_rgb(82, 42, 39),
+            egui::Color32::from_rgb(187, 88, 79),
+            egui::Color32::from_rgb(255, 232, 228),
+        ),
+    };
+
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, stroke))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).strong().color(text_color));
+        })
+        .response
+        .on_hover_text(&indicator.detail);
+}
+
 fn status_badge(ui: &mut egui::Ui, text: &str, active: bool) {
     let (fill, stroke, text_color) = if active {
         (
@@ -935,17 +1957,23 @@ fn format_pids(pids: &[u32]) -> String {
 }
 
 fn privileged_command_text() -> String {
+    privileged_daemon_command_text(None)
+}
+
+fn privileged_daemon_command_text(config_path: Option<&Path>) -> String {
     #[cfg(target_os = "windows")]
     {
+        let arguments = powershell_daemon_arguments(config_path);
         return std::env::current_exe().map_or_else(
             |_| {
-                "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath packet-gate-rs -ArgumentList ui"
-                    .to_owned()
+                format!(
+                    "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath packet-gate-rs -ArgumentList {arguments}"
+                )
             },
             |path| {
                 format!(
-                    "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath '{}' -ArgumentList ui",
-                    escape_powershell_single_quoted(&path.display().to_string())
+                    "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath '{}' -ArgumentList {arguments}",
+                    escape_powershell_single_quoted(&path.display().to_string()),
                 )
             },
         );
@@ -953,16 +1981,88 @@ fn privileged_command_text() -> String {
 
     #[cfg(not(target_os = "windows"))]
     {
+        let arguments = config_path.map_or_else(
+            || "daemon".to_owned(),
+            |path| {
+                format!(
+                    "daemon --config {}",
+                    shell_single_quote(&path.display().to_string())
+                )
+            },
+        );
         std::env::current_exe().map_or_else(
-            |_| "sudo packet-gate-rs ui".to_owned(),
-            |path| format!("sudo {} ui", path.display()),
+            |_| format!("sudo packet-gate-rs {arguments}"),
+            |path| {
+                format!(
+                    "sudo {} {arguments}",
+                    shell_single_quote(&path.display().to_string())
+                )
+            },
+        )
+    }
+}
+
+fn privileged_clear_limits_command_text(interface: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let arguments = powershell_clear_limits_arguments(interface);
+        return std::env::current_exe().map_or_else(
+            |_| {
+                format!(
+                    "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath packet-gate-rs -ArgumentList {arguments}"
+                )
+            },
+            |path| {
+                format!(
+                    "powershell -NoProfile -Command Start-Process -Verb RunAs -FilePath '{}' -ArgumentList {arguments}",
+                    escape_powershell_single_quoted(&path.display().to_string()),
+                )
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let arguments = format!("clear-limits {}", shell_single_quote(interface));
+        std::env::current_exe().map_or_else(
+            |_| format!("sudo packet-gate-rs {arguments}"),
+            |path| {
+                format!(
+                    "sudo {} {arguments}",
+                    shell_single_quote(&path.display().to_string())
+                )
+            },
         )
     }
 }
 
 #[cfg(target_os = "windows")]
+fn powershell_daemon_arguments(config_path: Option<&Path>) -> String {
+    match config_path {
+        Some(path) => format!(
+            "@('daemon','--config','{}')",
+            escape_powershell_single_quoted(&path.display().to_string())
+        ),
+        None => "@('daemon')".to_owned(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_clear_limits_arguments(interface: &str) -> String {
+    format!(
+        "@('clear-limits','{}')",
+        escape_powershell_single_quoted(interface)
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn privilege_label() -> &'static str {
@@ -986,11 +2086,12 @@ fn privilege_label() -> &'static str {
 mod tests {
     use std::time::Duration;
 
-    use crate::core::{ApplicationNetworkUsage, InterfaceCounters, ProgramKind};
+    use crate::core::{ApplicationNetworkUsage, InterfaceCounters, ProgramKind, Protocol};
 
     use super::{
-        application_activity_value, calculate_application_rates, calculate_interface_rates,
-        format_application_total, format_application_usage, format_bytes, format_rate,
+        RateLimitDraft, application_activity_value, build_application_rate_limit_config,
+        build_interface_rate_limit_config, calculate_application_rates, calculate_interface_rates,
+        format_application_total, format_application_usage, format_bytes, format_rate, mbps_to_bps,
         merge_application_history, privilege_label,
     };
 
@@ -1070,6 +2171,67 @@ mod tests {
 
         assert_eq!(current[0].download_bps, Some(2_000));
         assert_eq!(current[0].upload_bps, Some(500));
+    }
+
+    #[test]
+    fn converts_mbps_to_bps_for_rate_limits() {
+        assert_eq!(mbps_to_bps("download", 12.5), Ok(12_500_000));
+        assert!(mbps_to_bps("download", 0.0).is_err());
+    }
+
+    #[test]
+    fn builds_interface_rate_limit_config_from_ui_values() {
+        let config = build_interface_rate_limit_config("eth0", true, 1000, true, 50.0, true, 10.0)
+            .expect("config");
+
+        assert_eq!(config.policies.len(), 1);
+        let policy = &config.policies[0];
+        assert_eq!(policy.interface.as_deref(), Some("eth0"));
+        assert_eq!(policy.protocol, Some(Protocol::Any));
+        assert_eq!(policy.download_bps, Some(50_000_000));
+        assert_eq!(policy.upload_bps, Some(10_000_000));
+    }
+
+    #[test]
+    fn builds_application_block_config_from_ui_values() {
+        let application = ApplicationNetworkUsage {
+            name: "waterfox-g".to_owned(),
+            program_kind: ProgramKind::User,
+            pids: vec![1234],
+            app_path: None,
+            active_sockets: 2,
+            download_bytes: 0,
+            upload_bytes: 0,
+            download_bps: None,
+            upload_bps: None,
+        };
+        let draft = RateLimitDraft {
+            interface: "wlan0".to_owned(),
+            cleanup_on_exit: true,
+            sample_interval_ms: 1000,
+            block: true,
+            download_enabled: false,
+            download_mbps: 50.0,
+            upload_enabled: false,
+            upload_mbps: 10.0,
+        };
+
+        let config = build_application_rate_limit_config(&application, &draft).expect("config");
+
+        let policy = &config.policies[0];
+        assert!(policy.block);
+        assert_eq!(policy.process_name.as_deref(), Some("waterfox-g"));
+        assert_eq!(policy.interface.as_deref(), Some("wlan0"));
+        assert_eq!(policy.download_bps, None);
+        assert_eq!(policy.upload_bps, None);
+    }
+
+    #[test]
+    fn rejects_interface_rate_limit_without_rate() {
+        let error = build_interface_rate_limit_config("eth0", true, 1000, false, 50.0, false, 10.0)
+            .expect_err("missing rate should fail");
+
+        assert!(error.contains("enable at least one"));
     }
 
     #[test]

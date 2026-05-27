@@ -41,11 +41,29 @@ pub fn collect_network_snapshot() -> NetworkSnapshot {
     snapshot
 }
 
-pub fn apply_rate_limits(policies: &[RateLimitPolicy]) -> Result<(), AppError> {
-    for policy in policies {
+pub fn replace_rate_limits(
+    _previous: &[RateLimitPolicy],
+    next: &[RateLimitPolicy],
+) -> Result<(), AppError> {
+    for policy in next {
         policy.validate()?;
     }
 
+    if next.iter().all(|policy| !policy.enabled) {
+        Ok(())
+    } else {
+        Err(AppError::Runtime(
+            "Windows rate limiting is not implemented yet; it needs an elevated WFP/QoS provider"
+                .to_owned(),
+        ))
+    }
+}
+
+pub fn clear_rate_limits(_policies: &[RateLimitPolicy]) -> Result<(), AppError> {
+    Ok(())
+}
+
+pub fn clear_interface_rate_limit_by_name(_interface: &str) -> Result<(), AppError> {
     Ok(())
 }
 

@@ -7,7 +7,8 @@ packet-gate-rs
 
 Usage:
   packet-gate-rs ui
-  packet-gate-rs daemon [--once]
+  packet-gate-rs daemon [--config <path>] [--once]
+  packet-gate-rs clear-limits <interface>
   packet-gate-rs status
   packet-gate-rs validate-config <path>
 ";
@@ -15,9 +16,17 @@ Usage:
 #[derive(Debug, Eq, PartialEq)]
 pub enum Command {
     Ui,
-    Daemon { once: bool },
+    Daemon {
+        once: bool,
+        config_path: Option<PathBuf>,
+    },
+    ClearLimits {
+        interface: String,
+    },
     Status,
-    ValidateConfig { path: PathBuf },
+    ValidateConfig {
+        path: PathBuf,
+    },
     Help,
 }
 
@@ -32,6 +41,7 @@ impl Command {
         match args.next().as_deref() {
             None | Some("ui") => Ok(Self::Ui),
             Some("daemon") => parse_daemon(args),
+            Some("clear-limits") => parse_clear_limits(args),
             Some("status") => no_extra_args(args, Self::Status),
             Some("validate-config") => parse_validate_config(args),
             Some("help" | "--help" | "-h") => no_extra_args(args, Self::Help),
@@ -40,30 +50,52 @@ impl Command {
     }
 }
 
-pub fn validate_config_file(path: &Path) -> Result<(), AppError> {
+fn parse_clear_limits(mut args: impl Iterator<Item = String>) -> Result<Command, AppError> {
+    let interface = args
+        .next()
+        .ok_or_else(|| AppError::Config("missing interface".to_owned()))?;
+    no_extra_args(args, Command::ClearLimits { interface })
+}
+
+pub fn load_config_file(path: &Path) -> Result<Config, AppError> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         AppError::Config(format!(
             "failed to read config '{}': {error}",
             path.display()
         ))
     })?;
-    let config = Config::from_toml(&text)?;
+    Config::from_toml(&text)
+}
+
+pub fn validate_config_file(path: &Path) -> Result<(), AppError> {
+    let config = load_config_file(path)?;
     println!("config valid: {}", config.summary());
     Ok(())
 }
 
 fn parse_daemon(args: impl Iterator<Item = String>) -> Result<Command, AppError> {
     let mut once = false;
+    let mut config_path = None;
+    let mut args = args.peekable();
 
-    for arg in args {
-        if arg == "--once" {
-            once = true;
-        } else {
-            return Err(AppError::Config(format!("unknown daemon option: {arg}")));
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--once" => once = true,
+            "--config" => {
+                let path = args.next().ok_or_else(|| {
+                    AppError::Config("missing path after daemon --config".to_owned())
+                })?;
+                if config_path.replace(PathBuf::from(path)).is_some() {
+                    return Err(AppError::Config(
+                        "daemon --config may only be provided once".to_owned(),
+                    ));
+                }
+            }
+            _ => return Err(AppError::Config(format!("unknown daemon option: {arg}"))),
         }
     }
 
-    Ok(Command::Daemon { once })
+    Ok(Command::Daemon { once, config_path })
 }
 
 fn parse_validate_config(mut args: impl Iterator<Item = String>) -> Result<Command, AppError> {
@@ -105,7 +137,42 @@ mod tests {
                 "--once".to_owned(),
             ])
             .expect("command"),
-            Command::Daemon { once: true }
+            Command::Daemon {
+                once: true,
+                config_path: None
+            }
+        );
+    }
+
+    #[test]
+    fn parses_daemon_config() {
+        assert_eq!(
+            Command::parse([
+                "packet-gate-rs".to_owned(),
+                "daemon".to_owned(),
+                "--config".to_owned(),
+                "examples/packet-gate.toml".to_owned(),
+            ])
+            .expect("command"),
+            Command::Daemon {
+                once: false,
+                config_path: Some("examples/packet-gate.toml".into())
+            }
+        );
+    }
+
+    #[test]
+    fn parses_clear_limits() {
+        assert_eq!(
+            Command::parse([
+                "packet-gate-rs".to_owned(),
+                "clear-limits".to_owned(),
+                "wlan0".to_owned(),
+            ])
+            .expect("command"),
+            Command::ClearLimits {
+                interface: "wlan0".to_owned()
+            }
         );
     }
 }

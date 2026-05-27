@@ -35,19 +35,46 @@ impl DaemonState {
 
     fn apply_config(&mut self, config: Config) -> Result<(), AppError> {
         config.validate()?;
-        platform::apply_rate_limits(&config.policies)?;
+        platform::replace_rate_limits(&self.config.policies, &config.policies)?;
         self.config = config;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), AppError> {
+        if self.config.cleanup_on_exit {
+            platform::clear_rate_limits(&self.config.policies)?;
+        }
+        self.running = false;
+        Ok(())
+    }
+
+    fn refresh_rate_limits(&self) -> Result<(), AppError> {
+        if self.config.policies.iter().any(|policy| policy.enabled) {
+            platform::replace_rate_limits(&self.config.policies, &self.config.policies)?;
+        }
         Ok(())
     }
 }
 
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        if self.running && self.config.cleanup_on_exit {
+            let _result = platform::clear_rate_limits(&self.config.policies);
+        }
+    }
+}
+
 pub fn run(mode: DaemonMode) -> Result<(), AppError> {
+    run_with_config(mode, Config::default())
+}
+
+pub fn run_with_config(mode: DaemonMode, config: Config) -> Result<(), AppError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
         .map_err(|error| AppError::Runtime(format!("failed to start async runtime: {error}")))?;
 
-    runtime.block_on(run_async(mode))
+    runtime.block_on(run_async(mode, config))
 }
 
 pub fn status_snapshot() -> Status {
@@ -59,15 +86,13 @@ pub fn status_snapshot() -> Status {
     }
 }
 
-async fn run_async(mode: DaemonMode) -> Result<(), AppError> {
+async fn run_async(mode: DaemonMode, config: Config) -> Result<(), AppError> {
     let mut state = DaemonState {
         config: Config::default(),
         running: true,
     };
 
-    if let Response::Rejected(message) =
-        handle_request(&mut state, Request::ApplyConfig(Config::default()))
-    {
+    if let Response::Rejected(message) = handle_request(&mut state, Request::ApplyConfig(config)) {
         return Err(AppError::Runtime(message));
     }
 
@@ -77,15 +102,30 @@ async fn run_async(mode: DaemonMode) -> Result<(), AppError> {
     }
 
     if mode == DaemonMode::Once {
-        let _response = handle_request(&mut state, Request::Shutdown);
+        if let Response::Rejected(message) = handle_request(&mut state, Request::Shutdown) {
+            return Err(AppError::Runtime(message));
+        }
         return Ok(());
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
-        interval.tick().await;
-        let status = state.status();
-        println!("{status}");
+        tokio::select! {
+            _ = interval.tick() => {
+                if let Err(error) = state.refresh_rate_limits() {
+                    eprintln!("rate limit refresh failed: {error}");
+                }
+                let status = state.status();
+                println!("{status}");
+            }
+            signal = tokio::signal::ctrl_c() => {
+                signal.map_err(|error| AppError::Runtime(format!("failed to listen for shutdown signal: {error}")))?;
+                if let Response::Rejected(message) = handle_request(&mut state, Request::Shutdown) {
+                    return Err(AppError::Runtime(message));
+                }
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -96,10 +136,10 @@ fn handle_request(state: &mut DaemonState, request: Request) -> Response {
             Ok(()) => Response::Accepted,
             Err(error) => Response::Rejected(error.to_string()),
         },
-        Request::Shutdown => {
-            state.running = false;
-            Response::Accepted
-        }
+        Request::Shutdown => match state.shutdown() {
+            Ok(()) => Response::Accepted,
+            Err(error) => Response::Rejected(error.to_string()),
+        },
     }
 }
 
@@ -122,15 +162,16 @@ mod tests {
             &mut state,
             Request::ApplyConfig(Config {
                 policies: vec![RateLimitPolicy {
-                    name: "Browser".to_owned(),
-                    enabled: true,
+                    name: "Interface cap".to_owned(),
+                    enabled: false,
+                    block: false,
                     interface: None,
-                    process_name: Some("firefox".to_owned()),
+                    process_name: None,
                     app_path: None,
                     remote_ip: None,
                     remote_port: None,
                     protocol: None,
-                    download_bps: Some(1_000_000),
+                    download_bps: None,
                     upload_bps: None,
                 }],
                 ..Config::default()

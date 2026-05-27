@@ -20,14 +20,19 @@ fn main() -> ExitCode {
 fn run(command: cli::Command) -> ExitCode {
     let result = match command {
         cli::Command::Ui => ui::run(),
-        cli::Command::Daemon { once } => {
+        cli::Command::Daemon { once, config_path } => {
             let mode = if once {
                 daemon::DaemonMode::Once
             } else {
                 daemon::DaemonMode::Foreground
             };
-            daemon::run(mode)
+            match config_path {
+                Some(path) => cli::load_config_file(&path)
+                    .and_then(|config| daemon::run_with_config(mode, config)),
+                None => daemon::run(mode),
+            }
         }
+        cli::Command::ClearLimits { interface } => platform::clear_interface_rate_limit(&interface),
         cli::Command::Status => {
             let status = daemon::status_snapshot();
             println!("{status}");

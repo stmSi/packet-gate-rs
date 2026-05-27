@@ -2,13 +2,10 @@ cleanup_on_exit = true
 sample_interval_ms = 1000
 
 [[policies]]
-name = "Browser downloads"
+name = "Interface cap"
 enabled = true
 interface = "eth0"
-process_name = "firefox"
-remote_ip = "203.0.113.10"
-remote_port = 443
-protocol = "tcp"
+protocol = "any"
 download_bps = 50000000
 upload_bps = 10000000
 

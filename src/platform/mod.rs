@@ -89,19 +89,56 @@ pub fn collect_network_snapshot() -> NetworkSnapshot {
     }
 }
 
-pub fn apply_rate_limits(policies: &[RateLimitPolicy]) -> Result<(), AppError> {
+pub fn replace_rate_limits(
+    previous: &[RateLimitPolicy],
+    next: &[RateLimitPolicy],
+) -> Result<(), AppError> {
     #[cfg(target_os = "linux")]
     {
-        linux::apply_rate_limits(policies)
+        linux::replace_rate_limits(previous, next)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows::apply_rate_limits(policies)
+        windows::replace_rate_limits(previous, next)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        unsupported::apply_rate_limits(policies)
+        unsupported::replace_rate_limits(previous, next)
+    }
+}
+
+pub fn clear_rate_limits(policies: &[RateLimitPolicy]) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::clear_rate_limits(policies)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::clear_rate_limits(policies)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        unsupported::clear_rate_limits(policies)
+    }
+}
+
+pub fn clear_interface_rate_limit(interface: &str) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::clear_interface_rate_limit_by_name(interface)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::clear_interface_rate_limit_by_name(interface)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        unsupported::clear_interface_rate_limit_by_name(interface)
     }
 }
