@@ -62,6 +62,8 @@ pub struct RateLimitPolicy {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub block: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow: bool,
     pub interface: Option<String>,
     pub process_name: Option<String>,
     pub app_path: Option<PathBuf>,
@@ -96,7 +98,21 @@ impl RateLimitPolicy {
             validate_rate("upload_bps", upload_bps)?;
         }
 
+        if self.block && self.allow {
+            return Err(ValidationError::ConflictingPolicyActions {
+                policy: self.name.clone(),
+            }
+            .into());
+        }
+
         if self.enabled {
+            if self.allow && self.process_name.is_none() && self.app_path.is_none() {
+                return Err(ValidationError::AllowRequiresApplication {
+                    policy: self.name.clone(),
+                }
+                .into());
+            }
+
             if !self.has_target() {
                 return Err(ValidationError::MissingTarget {
                     policy: self.name.clone(),
@@ -134,7 +150,7 @@ impl RateLimitPolicy {
     }
 
     pub fn has_action(&self) -> bool {
-        self.block || self.has_rate()
+        self.block || self.allow || self.has_rate()
     }
 }
 
@@ -265,8 +281,12 @@ pub enum ValidationError {
     InvalidRate { field: &'static str },
     #[error("enabled policy {policy:?} must set at least one target")]
     MissingTarget { policy: String },
-    #[error("enabled policy {policy:?} must set at least one rate")]
+    #[error("enabled policy {policy:?} must set at least one action")]
     MissingRate { policy: String },
+    #[error("policy {policy:?} cannot be both block and allow")]
+    ConflictingPolicyActions { policy: String },
+    #[error("allow policy {policy:?} must set process_name or app_path")]
+    AllowRequiresApplication { policy: String },
 }
 
 pub fn validate_sample_interval_ms(sample_interval_ms: u64) -> Result<(), ValidationError> {
@@ -432,6 +452,7 @@ upload_bps = 10000000
                 name: "Disabled placeholder".to_owned(),
                 enabled: false,
                 block: false,
+                allow: false,
                 interface: None,
                 process_name: None,
                 app_path: None,
@@ -464,5 +485,48 @@ download_bps = 1000
             config,
             Err(AppError::Validation(ValidationError::MissingTarget { .. }))
         ));
+    }
+
+    #[test]
+    fn allow_policies_need_application_target() {
+        let config = Config::from_toml(
+            r#"
+sample_interval_ms = 1000
+cleanup_on_exit = true
+
+[[policies]]
+name = "Allow interface only"
+enabled = true
+allow = true
+interface = "eth0"
+"#,
+        );
+
+        assert!(matches!(
+            config,
+            Err(AppError::Validation(
+                ValidationError::AllowRequiresApplication { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn allow_policy_is_an_action() {
+        let config = Config::from_toml(
+            r#"
+sample_interval_ms = 1000
+cleanup_on_exit = true
+
+[[policies]]
+name = "Allow browser"
+enabled = true
+allow = true
+interface = "eth0"
+process_name = "firefox"
+"#,
+        )
+        .expect("allow policy should validate");
+
+        assert!(config.policies[0].has_action());
     }
 }

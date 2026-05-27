@@ -32,6 +32,7 @@ const ROOT_QDISC_HANDLE: &str = "1:";
 const DEFAULT_CLASS_ID: &str = "1:1";
 const DEFAULT_CLASS_MINOR: &str = "1";
 const INGRESS_QDISC_HANDLE: &str = "ffff:";
+const MATCHALL_DROP_PRIO: u32 = 60_000;
 const MIN_BURST_BYTES: u64 = 16 * 1024;
 const MAX_BURST_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -276,6 +277,7 @@ struct InterfacePlan {
 struct AppLimitRule {
     name: String,
     block: bool,
+    allow: bool,
     download_bps: Option<u64>,
     upload_bps: Option<u64>,
     flows: Vec<SocketFlow>,
@@ -367,6 +369,7 @@ fn build_app_limit_rule(policy: &RateLimitPolicy, process_scan: &ProcessScan) ->
     AppLimitRule {
         name: policy.name.clone(),
         block: policy.block,
+        allow: policy.allow,
         download_bps: policy.download_bps,
         upload_bps: policy.upload_bps,
         flows,
@@ -457,6 +460,13 @@ fn validate_linux_rate_limit_policy(policy: &RateLimitPolicy) -> Result<(), AppE
         )));
     }
 
+    if policy.allow && policy.process_name.is_none() && policy.app_path.is_none() {
+        return Err(AppError::Runtime(format!(
+            "allow policy {:?} must target an app on Linux",
+            policy.name
+        )));
+    }
+
     Ok(())
 }
 
@@ -493,13 +503,13 @@ fn apply_interface_rate_limit_plan(interface: &str, plan: &InterfacePlan) -> Res
         || plan
             .app_rules
             .iter()
-            .any(|rule| rule.block || rule.upload_bps.is_some());
+            .any(|rule| rule.block || rule.allow || rule.upload_bps.is_some());
     let needs_ingress = plan.interface_limit.block
         || plan.interface_limit.download_bps.is_some()
         || plan
             .app_rules
             .iter()
-            .any(|rule| rule.block || rule.download_bps.is_some());
+            .any(|rule| rule.block || rule.allow || rule.download_bps.is_some());
 
     if needs_egress {
         apply_egress_plan(interface, plan)?;
@@ -526,20 +536,20 @@ fn apply_egress_plan(interface: &str, plan: &InterfacePlan) -> Result<(), AppErr
         DEFAULT_CLASS_MINOR.to_owned(),
     ])?;
 
-    let default_bps = if plan.interface_limit.block {
+    let has_allow_rules = plan.app_rules.iter().any(|rule| rule.allow);
+    let default_bps = if plan.interface_limit.block && !has_allow_rules {
         1
     } else {
         plan.interface_limit.upload_bps.unwrap_or(MAX_RATE_BPS)
     };
     replace_htb_class(interface, DEFAULT_CLASS_ID, default_bps)?;
 
-    if plan.interface_limit.block {
-        add_egress_matchall_drop(interface, 1)?;
-        return Ok(());
-    }
-
     for (index, rule) in plan.app_rules.iter().enumerate() {
         add_egress_app_rule(interface, rule, index)?;
+    }
+
+    if plan.interface_limit.block {
+        add_egress_matchall_drop(interface, MATCHALL_DROP_PRIO)?;
     }
 
     Ok(())
@@ -580,17 +590,16 @@ fn apply_ingress_plan(interface: &str, plan: &InterfacePlan) -> Result<(), AppEr
         "ingress".to_owned(),
     ])?;
 
-    if plan.interface_limit.block {
-        add_ingress_matchall_drop(interface, 1)?;
-        return Ok(());
-    }
-
     if let Some(download_bps) = plan.interface_limit.download_bps {
         add_ingress_matchall_police(interface, 1, download_bps)?;
     }
 
     for (index, rule) in plan.app_rules.iter().enumerate() {
         add_ingress_app_rule(interface, rule, index)?;
+    }
+
+    if plan.interface_limit.block {
+        add_ingress_matchall_drop(interface, MATCHALL_DROP_PRIO)?;
     }
 
     Ok(())
@@ -617,6 +626,15 @@ fn add_egress_app_rule(interface: &str, rule: &AppLimitRule, index: usize) -> Re
                 "src_port",
                 &class_id,
             )?;
+        } else if rule.allow {
+            add_flower_class(
+                interface,
+                ROOT_QDISC_HANDLE,
+                priority,
+                flow,
+                "src_port",
+                DEFAULT_CLASS_ID,
+            )?;
         }
     }
 
@@ -641,6 +659,8 @@ fn add_ingress_app_rule(
                 "dst_port",
                 download_bps,
             )?;
+        } else if rule.allow {
+            add_flower_pass(interface, INGRESS_QDISC_HANDLE, priority, flow, "dst_port")?;
         }
     }
 
@@ -729,6 +749,18 @@ fn add_flower_drop(
 ) -> Result<(), AppError> {
     let mut args = flower_filter_args(interface, parent, prio, flow, port_field);
     args.extend(["action".to_owned(), "drop".to_owned()]);
+    run_tc(args)
+}
+
+fn add_flower_pass(
+    interface: &str,
+    parent: &str,
+    prio: u32,
+    flow: &SocketFlow,
+    port_field: &str,
+) -> Result<(), AppError> {
+    let mut args = flower_filter_args(interface, parent, prio, flow, port_field);
+    args.extend(["action".to_owned(), "pass".to_owned()]);
     run_tc(args)
 }
 
@@ -1520,6 +1552,7 @@ mod tests {
                 name: "Interface cap".to_owned(),
                 enabled: true,
                 block: false,
+                allow: false,
                 interface: Some("eth0".to_owned()),
                 process_name: None,
                 app_path: None,
@@ -1533,6 +1566,7 @@ mod tests {
                 name: "Stricter upload".to_owned(),
                 enabled: true,
                 block: false,
+                allow: false,
                 interface: Some("eth0".to_owned()),
                 process_name: None,
                 app_path: None,
@@ -1556,6 +1590,7 @@ mod tests {
             name: "Browser cap".to_owned(),
             enabled: true,
             block: false,
+            allow: false,
             interface: Some("eth0".to_owned()),
             process_name: Some("firefox".to_owned()),
             app_path: None,

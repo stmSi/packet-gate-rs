@@ -165,6 +165,7 @@ mod tests {
                     name: "Interface cap".to_owned(),
                     enabled: false,
                     block: false,
+                    allow: false,
                     interface: None,
                     process_name: None,
                     app_path: None,

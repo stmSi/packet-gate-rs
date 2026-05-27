@@ -69,10 +69,13 @@ copyable command shown by the UI or run the daemon command from an elevated
 terminal.
 
 Application rows include a search box above the table, a rule indicator
-(`none`, `limited`, or `blocked`), and row actions for `Limit`, `Block`, and
-`Unblock`. On Linux, `Unblock` clears Packet Gate `tc` rules for the app's
-target interface, so other Packet Gate rules on that same interface are cleared
-too. If the UI is not privileged, use the copied unblock command.
+(`none`, `allowed`, `limited`, or `blocked`), and row actions for `Limit`,
+`Block`, `Only`, and `Unblock`. `Only` creates an allowlist config: block the
+selected interface, then allow the selected app's observed TCP/UDP sockets. The
+daemon refreshes those app filters while it runs. On Linux, `Unblock` clears
+Packet Gate `tc` rules for the app's target interface, so other Packet Gate
+rules on that same interface are cleared too. If the UI is not privileged, use
+the copied unblock command.
 
 ## Minimal Config
 
@@ -87,4 +90,26 @@ interface = "eth0"
 protocol = "any"
 download_bps = 50000000
 upload_bps = 10000000
+```
+
+## Allow One App
+
+```toml
+cleanup_on_exit = true
+sample_interval_ms = 1000
+
+[[policies]]
+name = "Block interface"
+enabled = true
+block = true
+interface = "wlan0"
+protocol = "any"
+
+[[policies]]
+name = "Allow browser"
+enabled = true
+allow = true
+interface = "wlan0"
+process_name = "waterfox-g"
+protocol = "any"
 ```

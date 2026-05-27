@@ -301,48 +301,7 @@ impl PacketGateApp {
             ui.label(egui::RichText::new("Click an application row to target it.").weak());
         }
 
-        let app_selected = selected_application.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Limit App"))
-                .on_hover_text("Limit the selected app's currently active and newly observed sockets.")
-                .clicked()
-            {
-                self.apply_selected_application_limit(false);
-            }
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Block App"))
-                .on_hover_text("Drop traffic for the selected app's currently active and newly observed sockets.")
-                .clicked()
-            {
-                self.apply_selected_application_limit(true);
-            }
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Copy Limit Cmd"))
-                .clicked()
-            {
-                self.copy_selected_application_command(ui.ctx(), false);
-            }
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Copy Block Cmd"))
-                .clicked()
-            {
-                self.copy_selected_application_command(ui.ctx(), true);
-            }
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Unblock App"))
-                .on_hover_text("Clear Packet Gate rules on this app's target interface.")
-                .clicked()
-            {
-                self.unblock_selected_application();
-            }
-            if ui
-                .add_enabled(app_selected, egui::Button::new("Copy Unblock Cmd"))
-                .clicked()
-            {
-                self.copy_selected_application_clear_command(ui.ctx());
-            }
-        });
+        self.show_selected_application_actions(ui, selected_application.is_some());
 
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Target interface").strong());
@@ -611,6 +570,75 @@ impl PacketGateApp {
         }
     }
 
+    fn show_selected_application_actions(&mut self, ui: &mut egui::Ui, app_selected: bool) {
+        egui::ScrollArea::horizontal()
+            .id_salt("selected_application_actions")
+            .auto_shrink([false, true])
+            .max_height(40.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Limit App"))
+                        .on_hover_text(
+                            "Limit the selected app's currently active and newly observed sockets.",
+                        )
+                        .clicked()
+                    {
+                        self.apply_selected_application_limit(false);
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Block App"))
+                        .on_hover_text(
+                            "Drop traffic for the selected app's currently active and newly observed sockets.",
+                        )
+                        .clicked()
+                    {
+                        self.apply_selected_application_limit(true);
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Only App"))
+                        .on_hover_text(
+                            "Block the selected interface and allow only this app's observed sockets.",
+                        )
+                        .clicked()
+                    {
+                        self.apply_selected_application_allowlist();
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Copy Limit Cmd"))
+                        .clicked()
+                    {
+                        self.copy_selected_application_command(ui.ctx(), false);
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Copy Block Cmd"))
+                        .clicked()
+                    {
+                        self.copy_selected_application_command(ui.ctx(), true);
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Copy Only Cmd"))
+                        .clicked()
+                    {
+                        self.copy_selected_application_allowlist_command(ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Unblock App"))
+                        .on_hover_text("Clear Packet Gate rules on this app's target interface.")
+                        .clicked()
+                    {
+                        self.unblock_selected_application();
+                    }
+                    if ui
+                        .add_enabled(app_selected, egui::Button::new("Copy Unblock Cmd"))
+                        .clicked()
+                    {
+                        self.copy_selected_application_clear_command(ui.ctx());
+                    }
+                });
+            });
+    }
+
     fn selected_application(&self) -> Option<&ApplicationNetworkUsage> {
         let selected_id = self.selected_application_id.as_deref()?;
         self.snapshot
@@ -657,6 +685,30 @@ impl PacketGateApp {
     fn apply_application_limit(&mut self, application: &ApplicationNetworkUsage, block: bool) {
         self.select_application(application);
         let path = match self.write_application_config(application, block) {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        if self.daemon_process.is_some() {
+            self.stop_daemon_process();
+        }
+        self.start_daemon_process_with_config(Some(&path));
+    }
+
+    fn apply_selected_application_allowlist(&mut self) {
+        let Some(application) = self.selected_application().cloned() else {
+            self.message = "click an application row before applying only-app mode".to_owned();
+            return;
+        };
+        self.apply_application_allowlist(&application);
+    }
+
+    fn apply_application_allowlist(&mut self, application: &ApplicationNetworkUsage) {
+        self.select_application(application);
+        let path = match self.write_application_allowlist_config(application) {
             Ok(path) => path,
             Err(error) => {
                 self.message = error;
@@ -732,6 +784,23 @@ impl PacketGateApp {
         } else {
             "privileged app rate-limit command copied".to_owned()
         };
+    }
+
+    fn copy_selected_application_allowlist_command(&mut self, context: &egui::Context) {
+        let Some(application) = self.selected_application().cloned() else {
+            self.message = "click an application row before copying an only-app command".to_owned();
+            return;
+        };
+        let path = match self.write_application_allowlist_config(&application) {
+            Ok(path) => path,
+            Err(error) => {
+                self.message = error;
+                return;
+            }
+        };
+
+        context.copy_text(privileged_daemon_command_text(Some(&path)));
+        self.message = "privileged only-app command copied".to_owned();
     }
 
     fn copy_selected_application_clear_command(&mut self, context: &egui::Context) {
@@ -813,6 +882,15 @@ impl PacketGateApp {
         let draft = self.rate_limit_draft(block);
         let config = build_application_rate_limit_config(application, &draft)?;
         self.write_generated_config(config, "packet-gate-ui-app-rate-limit.toml")
+    }
+
+    fn write_application_allowlist_config(
+        &mut self,
+        application: &ApplicationNetworkUsage,
+    ) -> Result<PathBuf, String> {
+        let draft = self.rate_limit_draft(false);
+        let config = build_application_allowlist_config(application, &draft)?;
+        self.write_generated_config(config, "packet-gate-ui-app-allowlist.toml")
     }
 
     fn rate_limit_draft(&self, block: bool) -> RateLimitDraft {
@@ -1057,6 +1135,15 @@ impl PacketGateApp {
                                 self.apply_application_limit(application, true);
                             }
                             if ui
+                                .small_button("Only")
+                                .on_hover_text(
+                                    "Block the selected interface and allow only this app.",
+                                )
+                                .clicked()
+                            {
+                                self.apply_application_allowlist(application);
+                            }
+                            if ui
                                 .add_enabled(
                                     indicator.state != ApplicationPolicyState::None,
                                     egui::Button::new("Unblock"),
@@ -1129,13 +1216,25 @@ impl PacketGateApp {
         application: &ApplicationNetworkUsage,
     ) -> ApplicationPolicyIndicator {
         let mut limited = None;
-        for policy in self
-            .config
-            .policies
-            .iter()
-            .filter(|policy| policy.enabled && policy_targets_application(policy, application))
-        {
+        let mut blocked_by_interface = None;
+        for policy in self.config.policies.iter().filter(|policy| policy.enabled) {
+            if !policy_targets_application(policy, application) {
+                if policy_is_interface_wide_block(policy) {
+                    blocked_by_interface = Some(ApplicationPolicyIndicator {
+                        state: ApplicationPolicyState::Blocked,
+                        detail: policy_rule_detail(policy),
+                    });
+                }
+                continue;
+            }
+
             let detail = policy_rule_detail(policy);
+            if policy.allow {
+                return ApplicationPolicyIndicator {
+                    state: ApplicationPolicyState::Allowed,
+                    detail,
+                };
+            }
             if policy.block {
                 return ApplicationPolicyIndicator {
                     state: ApplicationPolicyState::Blocked,
@@ -1150,10 +1249,12 @@ impl PacketGateApp {
             }
         }
 
-        limited.unwrap_or_else(|| ApplicationPolicyIndicator {
-            state: ApplicationPolicyState::None,
-            detail: "No Packet Gate app rule configured.".to_owned(),
-        })
+        limited
+            .or(blocked_by_interface)
+            .unwrap_or_else(|| ApplicationPolicyIndicator {
+                state: ApplicationPolicyState::None,
+                detail: "No Packet Gate app rule configured.".to_owned(),
+            })
     }
 
     fn interface_for_application_rule(
@@ -1165,6 +1266,17 @@ impl PacketGateApp {
             .policies
             .iter()
             .filter(|policy| policy.enabled && policy_targets_application(policy, application))
+            .find_map(|policy| policy.interface.as_ref())
+            .filter(|interface| !interface.trim().is_empty())
+        {
+            return Some(interface.trim().to_owned());
+        }
+
+        if let Some(interface) = self
+            .config
+            .policies
+            .iter()
+            .filter(|policy| policy.enabled)
             .find_map(|policy| policy.interface.as_ref())
             .filter(|interface| !interface.trim().is_empty())
         {
@@ -1236,6 +1348,7 @@ enum SortColumn {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ApplicationPolicyState {
     None,
+    Allowed,
     Limited,
     Blocked,
 }
@@ -1447,6 +1560,7 @@ fn build_interface_rate_limit_config(
             name: "UI interface cap".to_owned(),
             enabled: true,
             block: false,
+            allow: false,
             interface: Some(interface.to_owned()),
             process_name: None,
             app_path: None,
@@ -1492,6 +1606,7 @@ fn build_application_rate_limit_config(
             name: policy_name_for_application(&application.name),
             enabled: true,
             block: draft.block,
+            allow: false,
             interface: Some(interface.to_owned()),
             process_name,
             app_path,
@@ -1501,6 +1616,54 @@ fn build_application_rate_limit_config(
             download_bps,
             upload_bps,
         }],
+    };
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+fn build_application_allowlist_config(
+    application: &ApplicationNetworkUsage,
+    draft: &RateLimitDraft,
+) -> Result<Config, String> {
+    let interface = draft.interface.trim();
+    if interface.is_empty() {
+        return Err("select a network interface before applying only-app mode".to_owned());
+    }
+
+    let (process_name, app_path) = application_target(application);
+    let config = Config {
+        cleanup_on_exit: draft.cleanup_on_exit,
+        sample_interval_ms: draft.sample_interval_ms,
+        policies: vec![
+            RateLimitPolicy {
+                name: "Block all traffic".to_owned(),
+                enabled: true,
+                block: true,
+                allow: false,
+                interface: Some(interface.to_owned()),
+                process_name: None,
+                app_path: None,
+                remote_ip: None,
+                remote_port: None,
+                protocol: Some(Protocol::Any),
+                download_bps: None,
+                upload_bps: None,
+            },
+            RateLimitPolicy {
+                name: policy_name_for_application(&application.name),
+                enabled: true,
+                block: false,
+                allow: true,
+                interface: Some(interface.to_owned()),
+                process_name,
+                app_path,
+                remote_ip: None,
+                remote_port: None,
+                protocol: Some(Protocol::Any),
+                download_bps: None,
+                upload_bps: None,
+            },
+        ],
     };
     config.validate().map_err(|error| error.to_string())?;
     Ok(config)
@@ -1758,10 +1921,17 @@ fn policy_targets_application(
             .is_some_and(|path| application.app_path.as_ref() == Some(path))
 }
 
+fn policy_is_interface_wide_block(policy: &RateLimitPolicy) -> bool {
+    policy.block && policy.process_name.is_none() && policy.app_path.is_none()
+}
+
 fn policy_rule_detail(policy: &RateLimitPolicy) -> String {
     let mut parts = Vec::new();
     if let Some(interface) = &policy.interface {
         parts.push(format!("interface {interface}"));
+    }
+    if policy.allow {
+        parts.push("allowed".to_owned());
     }
     if policy.block {
         parts.push("blocked".to_owned());
@@ -1803,6 +1973,12 @@ fn policy_state_badge(ui: &mut egui::Ui, indicator: &ApplicationPolicyIndicator)
             egui::Color32::from_rgb(38, 43, 46),
             egui::Color32::from_rgb(70, 79, 83),
             egui::Color32::from_rgb(174, 184, 188),
+        ),
+        ApplicationPolicyState::Allowed => (
+            "allowed",
+            egui::Color32::from_rgb(39, 91, 80),
+            egui::Color32::from_rgb(91, 178, 151),
+            egui::Color32::from_rgb(226, 247, 240),
         ),
         ApplicationPolicyState::Limited => (
             "limited",
@@ -2089,9 +2265,10 @@ mod tests {
     use crate::core::{ApplicationNetworkUsage, InterfaceCounters, ProgramKind, Protocol};
 
     use super::{
-        RateLimitDraft, application_activity_value, build_application_rate_limit_config,
-        build_interface_rate_limit_config, calculate_application_rates, calculate_interface_rates,
-        format_application_total, format_application_usage, format_bytes, format_rate, mbps_to_bps,
+        RateLimitDraft, application_activity_value, build_application_allowlist_config,
+        build_application_rate_limit_config, build_interface_rate_limit_config,
+        calculate_application_rates, calculate_interface_rates, format_application_total,
+        format_application_usage, format_bytes, format_rate, mbps_to_bps,
         merge_application_history, privilege_label,
     };
 
@@ -2224,6 +2401,42 @@ mod tests {
         assert_eq!(policy.interface.as_deref(), Some("wlan0"));
         assert_eq!(policy.download_bps, None);
         assert_eq!(policy.upload_bps, None);
+    }
+
+    #[test]
+    fn builds_application_allowlist_config_from_ui_values() {
+        let application = ApplicationNetworkUsage {
+            name: "waterfox-g".to_owned(),
+            program_kind: ProgramKind::User,
+            pids: vec![1234],
+            app_path: None,
+            active_sockets: 2,
+            download_bytes: 0,
+            upload_bytes: 0,
+            download_bps: None,
+            upload_bps: None,
+        };
+        let draft = RateLimitDraft {
+            interface: "wlan0".to_owned(),
+            cleanup_on_exit: true,
+            sample_interval_ms: 1000,
+            block: false,
+            download_enabled: false,
+            download_mbps: 50.0,
+            upload_enabled: false,
+            upload_mbps: 10.0,
+        };
+
+        let config = build_application_allowlist_config(&application, &draft).expect("config");
+
+        assert_eq!(config.policies.len(), 2);
+        assert!(config.policies[0].block);
+        assert!(config.policies[1].allow);
+        assert_eq!(
+            config.policies[1].process_name.as_deref(),
+            Some("waterfox-g")
+        );
+        assert_eq!(config.policies[1].interface.as_deref(), Some("wlan0"));
     }
 
     #[test]
