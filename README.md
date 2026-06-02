@@ -70,12 +70,12 @@ terminal.
 
 Application rows include a search box above the table, a rule indicator
 (`none`, `allowed`, `limited`, or `blocked`), and row actions for `Limit`,
-`Block`, `Only`, and `Unblock`. `Only` creates an allowlist config: block the
+`Block`, `Only`, and `Undo`. `Only` creates an allowlist config: block the
 selected interface, then allow the selected app's observed TCP/UDP sockets. The
-daemon refreshes those app filters while it runs. On Linux, `Unblock` clears
+daemon refreshes those app filters while it runs. On Linux, `Undo` clears
 Packet Gate `tc` rules for the app's target interface, so other Packet Gate
 rules on that same interface are cleared too. If the UI is not privileged, use
-the copied unblock command.
+the copied undo command.
 
 ## Minimal Config
 
@@ -113,3 +113,16 @@ interface = "wlan0"
 process_name = "waterfox-g"
 protocol = "any"
 ```
+
+## App Rule Test Helper
+
+For app-specific limit/block testing, run the example traffic generator:
+
+```sh
+cargo run --example net-test -- --host example.com --port 80 --interval-ms 1000
+```
+
+It appears as process `net-test` in the Applications table. Select that row and
+click `Block`, `Limit`, or `Only`. A working block should make the helper print
+connection or read errors instead of `ok bytes=...`. Stop the daemon or click
+`Undo` to restore traffic.

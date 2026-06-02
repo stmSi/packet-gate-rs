@@ -223,6 +223,7 @@ pub struct ApplicationNetworkUsage {
     pub program_kind: ProgramKind,
     pub pids: Vec<u32>,
     pub app_path: Option<PathBuf>,
+    pub interfaces: Vec<String>,
     pub active_sockets: usize,
     pub download_bytes: u64,
     pub upload_bytes: u64,

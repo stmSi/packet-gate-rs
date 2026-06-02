@@ -176,6 +176,7 @@ impl From<ApplicationAccumulator> for ApplicationNetworkUsage {
             program_kind: value.program_kind,
             pids: value.pids,
             app_path: value.app_path,
+            interfaces: Vec::new(),
             active_sockets: value.active_sockets,
             download_bytes: 0,
             upload_bytes: 0,

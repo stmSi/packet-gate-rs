@@ -250,6 +250,7 @@ struct ApplicationAccumulator {
     program_kind: ProgramKind,
     pids: Vec<u32>,
     app_path: Option<PathBuf>,
+    interfaces: BTreeSet<String>,
     active_sockets: usize,
     download_bytes: u64,
     upload_bytes: u64,
@@ -909,6 +910,7 @@ fn is_absent_qdisc_error(stderr: &[u8]) -> bool {
     [
         "cannot find",
         "cannot delete qdisc with handle of zero",
+        "invalid handle",
         "no such file",
         "no such qdisc",
         "invalid argument",
@@ -1247,6 +1249,7 @@ fn is_unspecified_endpoint(endpoint: Endpoint) -> bool {
 
 fn read_processes_with_sockets(socket_table: &SocketTable) -> ProcessScan {
     let mut scan = ProcessScan::default();
+    let interface_names = interface_names_by_ip();
 
     let Ok(entries) = fs::read_dir("/proc") else {
         return scan;
@@ -1272,6 +1275,7 @@ fn read_processes_with_sockets(socket_table: &SocketTable) -> ProcessScan {
                         program_kind: info.program_kind,
                         pids: Vec::new(),
                         app_path: info.app_path.clone(),
+                        interfaces: BTreeSet::new(),
                         active_sockets: 0,
                         download_bytes: 0,
                         upload_bytes: 0,
@@ -1285,6 +1289,9 @@ fn read_processes_with_sockets(socket_table: &SocketTable) -> ProcessScan {
                 }
 
                 for flow in flows {
+                    if let Some(names) = interface_names.get(&flow.local.ip) {
+                        entry.interfaces.extend(names.iter().cloned());
+                    }
                     scan.flow_owners.entry(flow).or_insert_with(|| key.clone());
                 }
             }
@@ -1300,6 +1307,20 @@ fn read_processes_with_sockets(socket_table: &SocketTable) -> ProcessScan {
     }
 
     scan
+}
+
+fn interface_names_by_ip() -> HashMap<IpAddr, Vec<String>> {
+    let mut names = HashMap::<IpAddr, Vec<String>>::new();
+    for interface in datalink::interfaces() {
+        for network in interface.ips {
+            names
+                .entry(network.ip())
+                .or_default()
+                .push(interface.name.clone());
+        }
+    }
+
+    names
 }
 
 fn read_process_socket_flows(pid: u32, socket_table: &SocketTable) -> io::Result<Vec<SocketFlow>> {
@@ -1465,6 +1486,7 @@ impl From<ApplicationAccumulator> for ApplicationNetworkUsage {
             program_kind: value.program_kind,
             pids: value.pids,
             app_path: value.app_path,
+            interfaces: value.interfaces.into_iter().collect(),
             active_sockets: value.active_sockets,
             download_bytes: value.download_bytes,
             upload_bytes: value.upload_bytes,
@@ -1616,6 +1638,7 @@ mod tests {
         assert!(is_absent_qdisc_error(
             b"Error: Cannot delete qdisc with handle of zero."
         ));
+        assert!(is_absent_qdisc_error(b"Error: Invalid handle."));
     }
 
     #[test]

@@ -26,8 +26,6 @@ const DEFAULT_UI_SCALE: f32 = 1.15;
 const MIN_UI_SCALE: f32 = 0.8;
 const MAX_UI_SCALE: f32 = 1.8;
 const MAX_DAEMON_LOG_LINES: usize = 300;
-const HEADER_HEIGHT: f32 = 48.0;
-const SIDEBAR_WIDTH: f32 = 360.0;
 
 struct PacketGateApp {
     status: Status,
@@ -39,9 +37,19 @@ struct PacketGateApp {
     search: String,
     sort_column: SortColumn,
     sort_descending: bool,
+    rule_filter: ApplicationRuleFilter,
     show_user_programs: bool,
     show_system_programs: bool,
     show_elevation_command: bool,
+    show_logger_window: bool,
+    monitoring_tab: MonitoringTab,
+    show_application_type_column: bool,
+    show_application_download_column: bool,
+    show_application_upload_column: bool,
+    show_application_current_column: bool,
+    show_application_total_column: bool,
+    show_application_sockets_column: bool,
+    show_application_pids_column: bool,
     ui_scale: f32,
     daemon_process: Option<ManagedDaemon>,
     daemon_logs: Arc<Mutex<VecDeque<String>>>,
@@ -57,11 +65,7 @@ struct PacketGateApp {
 impl Default for PacketGateApp {
     fn default() -> Self {
         let snapshot = platform::collect_network_snapshot();
-        let rate_limit_interface = snapshot
-            .interfaces
-            .first()
-            .map(|interface| interface.name.clone())
-            .unwrap_or_default();
+        let rate_limit_interface = preferred_rate_limit_interface(&snapshot.interfaces);
         Self {
             status: daemon::status_snapshot(),
             config: Config::default(),
@@ -75,9 +79,19 @@ impl Default for PacketGateApp {
             search: String::new(),
             sort_column: SortColumn::Current,
             sort_descending: true,
+            rule_filter: ApplicationRuleFilter::All,
             show_user_programs: true,
             show_system_programs: true,
             show_elevation_command: false,
+            show_logger_window: false,
+            monitoring_tab: MonitoringTab::Applications,
+            show_application_type_column: true,
+            show_application_download_column: true,
+            show_application_upload_column: true,
+            show_application_current_column: true,
+            show_application_total_column: true,
+            show_application_sockets_column: false,
+            show_application_pids_column: false,
             ui_scale: DEFAULT_UI_SCALE,
             daemon_process: None,
             daemon_logs: Arc::new(Mutex::new(VecDeque::new())),
@@ -96,8 +110,6 @@ impl eframe::App for PacketGateApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         apply_pretty_style(ui.ctx());
         ui.ctx().set_zoom_factor(self.ui_scale);
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(22, 24, 26));
         self.refresh_daemon_process();
 
         if self.last_sample.elapsed() >= self.sample_interval() {
@@ -105,145 +117,78 @@ impl eframe::App for PacketGateApp {
         }
         ui.ctx().request_repaint_after(self.sample_interval());
 
-        let app_rect = ui.max_rect();
-        let header_bottom = (app_rect.min.y + HEADER_HEIGHT).min(app_rect.max.y);
-        let header_rect =
-            egui::Rect::from_min_max(app_rect.min, egui::pos2(app_rect.max.x, header_bottom));
-        let body_rect =
-            egui::Rect::from_min_max(egui::pos2(app_rect.min.x, header_bottom), app_rect.max);
-        let sidebar_width = SIDEBAR_WIDTH
-            .min((body_rect.width() * 0.45).max(240.0))
-            .min(body_rect.width());
-        let sidebar_rect = egui::Rect::from_min_max(
-            body_rect.min,
-            egui::pos2(body_rect.min.x + sidebar_width, body_rect.max.y),
-        );
-        let main_rect = egui::Rect::from_min_max(
-            egui::pos2(sidebar_rect.max.x, body_rect.min.y),
-            body_rect.max,
-        );
-
-        let mut header_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("header")
-                .max_rect(header_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        header_ui.set_clip_rect(header_rect);
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(29, 32, 34))
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(&mut header_ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading(egui::RichText::new("Packet Gate").strong().size(22.0));
-                    ui.add_space(6.0);
-                    status_badge(ui, &self.status.platform.to_string(), false);
-                    status_badge(
-                        ui,
-                        if self.daemon_is_running() {
-                            "daemon running"
-                        } else {
-                            "daemon offline"
-                        },
-                        self.daemon_is_running(),
-                    );
-                    ui.separator();
-                    ui.label(egui::RichText::new(&self.message).weak());
-                    ui.separator();
-                    self.show_scale_controls(ui);
-                });
-            });
-
-        let mut sidebar_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("sidebar")
-                .max_rect(sidebar_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        sidebar_ui.set_clip_rect(sidebar_rect);
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(22, 24, 26))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(&mut sidebar_ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.show_rate_limit_controls(ui);
-
-                ui.add_space(16.0);
-                self.show_daemon_controls(ui);
-
-                ui.add_space(16.0);
-                section_heading(ui, "Config");
-                ui.checkbox(&mut self.config.cleanup_on_exit, "Cleanup on exit");
-                ui.add(
-                    egui::Slider::new(&mut self.config.sample_interval_ms, 100..=10_000)
-                        .text("Sample ms"),
+        egui::Panel::top("header").show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(egui::RichText::new("Packet Gate").strong().size(22.0));
+                ui.add_space(6.0);
+                status_badge(ui, &self.status.platform.to_string(), false);
+                status_badge(
+                    ui,
+                    if self.daemon_is_running() {
+                        "daemon running"
+                    } else {
+                        "daemon offline"
+                    },
+                    self.daemon_is_running(),
                 );
-                ui.label(format!("Policies: {}", self.config.policies.len()));
+                ui.separator();
+                ui.label(egui::RichText::new(&self.message).weak());
+                ui.separator();
+                self.show_scale_controls(ui);
+            });
+        });
 
-                ui.add_space(12.0);
-                if ui.button("Refresh").clicked() {
-                    self.refresh_monitoring();
-                }
-                if ui.button("Validate").clicked() {
-                    self.message = match self.config.validate() {
-                        Ok(()) => self.config.summary(),
-                        Err(error) => error.to_string(),
-                    };
-                }
+        egui::Panel::left("controls")
+            .resizable(true)
+            .default_size(340.0)
+            .min_size(280.0)
+            .max_size(480.0)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("controls_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.show_rate_limit_controls(ui);
 
-                if self.snapshot.requires_elevation {
-                    ui.add_space(16.0);
-                    callout(ui, true, |ui| {
-                        ui.label(format!(
-                            "{} process entries need elevated access",
-                            self.snapshot.permission_denied_processes
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui.button("Privileged command").clicked() {
-                                self.show_elevation_command = !self.show_elevation_command;
-                            }
-                            if self.show_elevation_command {
-                                let command = privileged_command_text();
-                                if ui.button("Copy").clicked() {
-                                    ui.ctx().copy_text(command.clone());
-                                    self.message = "privileged command copied".to_owned();
+                        ui.add_space(16.0);
+                        self.show_daemon_controls(ui);
+
+                        if self.snapshot.requires_elevation {
+                            ui.add_space(16.0);
+                            callout(ui, true, |ui| {
+                                ui.label(format!(
+                                    "{} process entries need elevated access",
+                                    self.snapshot.permission_denied_processes
+                                ));
+                                ui.horizontal(|ui| {
+                                    if ui.button("Privileged command").clicked() {
+                                        self.show_elevation_command = !self.show_elevation_command;
+                                    }
+                                    if self.show_elevation_command {
+                                        let command = privileged_command_text();
+                                        if ui.button("Copy").clicked() {
+                                            ui.ctx().copy_text(command.clone());
+                                            self.message = "privileged command copied".to_owned();
+                                        }
+                                    }
+                                });
+                                if self.show_elevation_command {
+                                    let command = privileged_command_text();
+                                    ui.add_space(4.0);
+                                    ui.monospace(command);
                                 }
-                            }
-                        });
-                        if self.show_elevation_command {
-                            let command = privileged_command_text();
-                            ui.add_space(4.0);
-                            ui.monospace(command);
+                            });
                         }
                     });
-                }
             });
 
-        ui.painter().vline(
-            sidebar_rect.max.x,
-            body_rect.y_range(),
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 69)),
-        );
+        egui::CentralPanel::default_margins().show_inside(ui, |ui| {
+            self.show_totals(ui);
+            ui.add_space(12.0);
+            self.show_monitoring_tabs(ui);
+        });
 
-        let mut main_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("main")
-                .max_rect(main_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        main_ui.set_clip_rect(main_rect);
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(22, 24, 26))
-            .inner_margin(egui::Margin::symmetric(10, 10))
-            .show(&mut main_ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.show_totals(ui);
-                ui.add_space(10.0);
-                self.show_interfaces(ui);
-                ui.add_space(12.0);
-                self.show_applications(ui);
-            });
+        self.show_logger_popup(ui.ctx());
     }
 }
 
@@ -292,8 +237,9 @@ impl PacketGateApp {
             ui.label(egui::RichText::new("Selected application").weak());
             ui.label(egui::RichText::new(&application.name).strong());
             ui.monospace(format!(
-                "{} | PIDs {} | sockets {}",
+                "{} | iface {} | PIDs {} | sockets {}",
                 application.program_kind,
+                application_interfaces_text(application),
                 format_pids(&application.pids),
                 application.active_sockets
             ));
@@ -327,6 +273,13 @@ impl PacketGateApp {
                     );
                 }
             });
+        if is_loopback_interface(&self.rate_limit_interface) {
+            ui.label(
+                egui::RichText::new("lo only affects local loopback traffic")
+                    .small()
+                    .color(egui::Color32::from_rgb(230, 177, 83)),
+            );
+        }
 
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.rate_limit_download_enabled, "Down");
@@ -351,16 +304,32 @@ impl PacketGateApp {
 
         ui.horizontal(|ui| {
             if ui.button("Apply Interface Limit").clicked() {
-                self.apply_interface_limit_from_ui();
+                self.apply_interface_limit_from_ui(ui.ctx());
             }
-            if ui.button("Copy Privileged").clicked() {
+            if ui
+                .button("Undo Interface")
+                .on_hover_text("Remove Packet Gate rules from the selected interface.")
+                .clicked()
+            {
+                self.undo_target_interface_rule(ui.ctx());
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Copy Apply Cmd").clicked() {
                 self.copy_privileged_rate_limit_command(ui.ctx());
+            }
+            if ui
+                .button("Copy Undo Cmd")
+                .on_hover_text("Copy the privileged command that removes Packet Gate rules.")
+                .clicked()
+            {
+                self.copy_target_interface_clear_command(ui.ctx());
             }
         });
 
         if let Some(path) = &self.last_rate_limit_config_path {
             ui.label(
-                egui::RichText::new(format!("Config: {}", path.display()))
+                egui::RichText::new(format!("Generated file: {}", path.display()))
                     .small()
                     .weak(),
             );
@@ -404,42 +373,72 @@ impl PacketGateApp {
         let logs_text = self.daemon_logs_text();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Logs").strong());
-            if ui
-                .add_enabled(!logs_text.is_empty(), egui::Button::new("Copy Logs"))
-                .clicked()
-            {
-                ui.ctx().copy_text(logs_text.clone());
-                self.message = "daemon logs copied".to_owned();
-            }
-            if ui
-                .add_enabled(!logs_text.is_empty(), egui::Button::new("Clear"))
-                .clicked()
-            {
-                self.clear_daemon_logs();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("<>").min_size(egui::vec2(30.0, 26.0)))
+                    .on_hover_text("Open full logger")
+                    .clicked()
+                {
+                    self.show_logger_window = true;
+                }
+                if ui
+                    .add_enabled(!logs_text.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    self.clear_daemon_logs();
+                }
+                if ui
+                    .add_enabled(!logs_text.is_empty(), egui::Button::new("Copy"))
+                    .on_hover_text("Copy all daemon logs")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(logs_text.clone());
+                    self.message = "daemon logs copied".to_owned();
+                }
+            });
         });
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(18, 21, 23))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 69)))
-            .corner_radius(egui::CornerRadius::same(7))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                egui::ScrollArea::both()
-                    .max_height(180.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if logs_text.is_empty() {
-                            ui.label(egui::RichText::new("no daemon logs yet").weak());
-                        } else {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&logs_text).monospace())
-                                    .selectable(true)
-                                    .extend(),
-                            );
+        show_log_body(ui, &logs_text, Some(180.0), "daemon_logs_compact");
+    }
+
+    fn show_logger_popup(&mut self, context: &egui::Context) {
+        if !self.show_logger_window {
+            return;
+        }
+
+        let mut open = self.show_logger_window;
+        let logs_text = self.daemon_logs_text();
+        let log_count = self.daemon_log_count();
+
+        egui::Window::new("Logger")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(920.0, 560.0))
+            .min_size(egui::vec2(520.0, 320.0))
+            .show(context, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{log_count} lines")).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!logs_text.is_empty(), egui::Button::new("Clear"))
+                            .clicked()
+                        {
+                            self.clear_daemon_logs();
+                            self.message = "daemon logs cleared".to_owned();
+                        }
+                        if ui
+                            .add_enabled(!logs_text.is_empty(), egui::Button::new("Copy All"))
+                            .clicked()
+                        {
+                            context.copy_text(logs_text.clone());
+                            self.message = "daemon logs copied".to_owned();
                         }
                     });
+                });
+                ui.add_space(6.0);
+                show_log_body(ui, &logs_text, None, "daemon_logs_popup");
             });
+
+        self.show_logger_window = open;
     }
 
     fn daemon_is_running(&self) -> bool {
@@ -564,6 +563,10 @@ impl PacketGateApp {
             .unwrap_or_default()
     }
 
+    fn daemon_log_count(&self) -> usize {
+        self.daemon_logs.lock().ok().map_or(0, |logs| logs.len())
+    }
+
     fn clear_daemon_logs(&self) {
         if let Ok(mut logs) = self.daemon_logs.lock() {
             logs.clear();
@@ -571,72 +574,99 @@ impl PacketGateApp {
     }
 
     fn show_selected_application_actions(&mut self, ui: &mut egui::Ui, app_selected: bool) {
-        egui::ScrollArea::horizontal()
-            .id_salt("selected_application_actions")
-            .auto_shrink([false, true])
-            .max_height(40.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Limit App"))
-                        .on_hover_text(
-                            "Limit the selected app's currently active and newly observed sockets.",
-                        )
-                        .clicked()
-                    {
-                        self.apply_selected_application_limit(false);
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Block App"))
-                        .on_hover_text(
-                            "Drop traffic for the selected app's currently active and newly observed sockets.",
-                        )
-                        .clicked()
-                    {
-                        self.apply_selected_application_limit(true);
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Only App"))
-                        .on_hover_text(
-                            "Block the selected interface and allow only this app's observed sockets.",
-                        )
-                        .clicked()
-                    {
-                        self.apply_selected_application_allowlist();
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Copy Limit Cmd"))
-                        .clicked()
-                    {
-                        self.copy_selected_application_command(ui.ctx(), false);
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Copy Block Cmd"))
-                        .clicked()
-                    {
-                        self.copy_selected_application_command(ui.ctx(), true);
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Copy Only Cmd"))
-                        .clicked()
-                    {
-                        self.copy_selected_application_allowlist_command(ui.ctx());
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Unblock App"))
-                        .on_hover_text("Clear Packet Gate rules on this app's target interface.")
-                        .clicked()
-                    {
-                        self.unblock_selected_application();
-                    }
-                    if ui
-                        .add_enabled(app_selected, egui::Button::new("Copy Unblock Cmd"))
-                        .clicked()
-                    {
-                        self.copy_selected_application_clear_command(ui.ctx());
-                    }
-                });
-            });
+        let button_width = sidebar_button_width(ui);
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Limit").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .on_hover_text("Limit the selected app's currently active and newly observed sockets.")
+                .clicked()
+            {
+                self.apply_selected_application_limit(ui.ctx(), false);
+            }
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Block").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .on_hover_text("Drop traffic for the selected app's currently active and newly observed sockets.")
+                .clicked()
+            {
+                self.apply_selected_application_limit(ui.ctx(), true);
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Only App").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .on_hover_text(
+                    "Block the selected interface and allow only this app's observed sockets.",
+                )
+                .clicked()
+            {
+                self.apply_selected_application_allowlist(ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Undo Rule").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .on_hover_text(
+                    "Remove Packet Gate limit/block/only rules from this app's target interface.",
+                )
+                .clicked()
+            {
+                self.undo_selected_application_rule(ui.ctx());
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Copy Limit").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .clicked()
+            {
+                self.copy_selected_application_command(ui.ctx(), false);
+            }
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Copy Block").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .clicked()
+            {
+                self.copy_selected_application_command(ui.ctx(), true);
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Copy Only").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .clicked()
+            {
+                self.copy_selected_application_allowlist_command(ui.ctx());
+            }
+            if ui
+                .add_enabled(
+                    app_selected,
+                    egui::Button::new("Copy Undo").min_size(egui::vec2(button_width, 28.0)),
+                )
+                .clicked()
+            {
+                self.copy_selected_application_clear_command(ui.ctx());
+            }
+        });
     }
 
     fn selected_application(&self) -> Option<&ApplicationNetworkUsage> {
@@ -649,17 +679,18 @@ impl PacketGateApp {
 
     fn select_application(&mut self, application: &ApplicationNetworkUsage) {
         self.selected_application_id = Some(application_identity(application));
-    }
-
-    fn ensure_rate_limit_interface(&mut self) {
-        if self.rate_limit_interface.is_empty()
-            && let Some(interface) = self.snapshot.interfaces.first()
-        {
-            self.rate_limit_interface = interface.name.clone();
+        if let Some(interface) = preferred_application_interface(application) {
+            self.rate_limit_interface = interface.to_owned();
         }
     }
 
-    fn apply_interface_limit_from_ui(&mut self) {
+    fn ensure_rate_limit_interface(&mut self) {
+        if self.rate_limit_interface.is_empty() {
+            self.rate_limit_interface = preferred_rate_limit_interface(&self.snapshot.interfaces);
+        }
+    }
+
+    fn apply_interface_limit_from_ui(&mut self, context: &egui::Context) {
         let path = match self.write_rate_limit_config() {
             Ok(path) => path,
             Err(error) => {
@@ -668,21 +699,23 @@ impl PacketGateApp {
             }
         };
 
-        if self.daemon_process.is_some() {
-            self.stop_daemon_process();
-        }
-        self.start_daemon_process_with_config(Some(&path));
+        self.start_or_copy_privileged_config(context, &path, "interface rate limit");
     }
 
-    fn apply_selected_application_limit(&mut self, block: bool) {
+    fn apply_selected_application_limit(&mut self, context: &egui::Context, block: bool) {
         let Some(application) = self.selected_application().cloned() else {
             self.message = "click an application row before applying an app rule".to_owned();
             return;
         };
-        self.apply_application_limit(&application, block);
+        self.apply_application_limit(context, &application, block);
     }
 
-    fn apply_application_limit(&mut self, application: &ApplicationNetworkUsage, block: bool) {
+    fn apply_application_limit(
+        &mut self,
+        context: &egui::Context,
+        application: &ApplicationNetworkUsage,
+        block: bool,
+    ) {
         self.select_application(application);
         let path = match self.write_application_config(application, block) {
             Ok(path) => path,
@@ -692,21 +725,23 @@ impl PacketGateApp {
             }
         };
 
-        if self.daemon_process.is_some() {
-            self.stop_daemon_process();
-        }
-        self.start_daemon_process_with_config(Some(&path));
+        let action = if block { "app block" } else { "app rate limit" };
+        self.start_or_copy_privileged_config(context, &path, action);
     }
 
-    fn apply_selected_application_allowlist(&mut self) {
+    fn apply_selected_application_allowlist(&mut self, context: &egui::Context) {
         let Some(application) = self.selected_application().cloned() else {
             self.message = "click an application row before applying only-app mode".to_owned();
             return;
         };
-        self.apply_application_allowlist(&application);
+        self.apply_application_allowlist(context, &application);
     }
 
-    fn apply_application_allowlist(&mut self, application: &ApplicationNetworkUsage) {
+    fn apply_application_allowlist(
+        &mut self,
+        context: &egui::Context,
+        application: &ApplicationNetworkUsage,
+    ) {
         self.select_application(application);
         let path = match self.write_application_allowlist_config(application) {
             Ok(path) => path,
@@ -716,27 +751,99 @@ impl PacketGateApp {
             }
         };
 
+        self.start_or_copy_privileged_config(context, &path, "only-app rule");
+    }
+
+    fn start_or_copy_privileged_config(
+        &mut self,
+        context: &egui::Context,
+        path: &Path,
+        action: &str,
+    ) {
+        if !can_apply_rate_limits_directly() {
+            context.copy_text(privileged_daemon_command_text(Some(path)));
+            append_daemon_log(
+                &self.daemon_logs,
+                format!(
+                    "{action} requires {}; privileged command copied",
+                    privilege_label()
+                ),
+            );
+            self.message = format!(
+                "{action} needs {}; privileged command copied",
+                privilege_label()
+            );
+            return;
+        }
+
         if self.daemon_process.is_some() {
             self.stop_daemon_process();
         }
-        self.start_daemon_process_with_config(Some(&path));
+        self.start_daemon_process_with_config(Some(path));
     }
 
-    fn unblock_selected_application(&mut self) {
+    fn undo_target_interface_rule(&mut self, context: &egui::Context) {
+        self.ensure_rate_limit_interface();
+        let interface = self.rate_limit_interface.trim().to_owned();
+        if interface.is_empty() {
+            self.message = "select an interface before undoing a rule".to_owned();
+            return;
+        }
+
+        self.clear_interface_rules(context, &interface, "interface undo");
+    }
+
+    fn copy_target_interface_clear_command(&mut self, context: &egui::Context) {
+        self.ensure_rate_limit_interface();
+        let interface = self.rate_limit_interface.trim().to_owned();
+        if interface.is_empty() {
+            self.message = "select an interface before copying an undo command".to_owned();
+            return;
+        }
+
+        self.copy_clear_command_for_interface(context, &interface);
+    }
+
+    fn undo_selected_application_rule(&mut self, context: &egui::Context) {
         let Some(application) = self.selected_application().cloned() else {
-            self.message = "click an application row before unblocking an app".to_owned();
+            self.message = "click an application row before undoing an app rule".to_owned();
             return;
         };
-        self.unblock_application(&application);
+        self.undo_application_rule(context, &application);
     }
 
-    fn unblock_application(&mut self, application: &ApplicationNetworkUsage) {
+    fn undo_application_rule(
+        &mut self,
+        context: &egui::Context,
+        application: &ApplicationNetworkUsage,
+    ) {
         self.select_application(application);
         let Some(interface) = self.interface_for_application_rule(application) else {
             self.message =
-                "select the interface that has Packet Gate rules before unblocking".to_owned();
+                "select the interface that has Packet Gate rules before undoing".to_owned();
             return;
         };
+
+        self.clear_interface_rules(context, &interface, "app rule undo");
+    }
+
+    fn clear_interface_rules(&mut self, context: &egui::Context, interface: &str, action: &str) {
+        if !can_apply_rate_limits_directly() {
+            context.copy_text(privileged_clear_limits_command_text(interface));
+            self.remove_interface_policies(interface);
+            append_daemon_log(
+                &self.daemon_logs,
+                format!(
+                    "{action} requires {}; privileged undo command copied for interface {interface}; local rule marker removed",
+                    privilege_label()
+                ),
+            );
+            self.message = format!(
+                "{action} needs {}; privileged undo command copied for {interface}; local rule marker removed",
+                privilege_label()
+            );
+            return;
+        }
 
         if self.daemon_process.is_some() {
             self.stop_daemon_process();
@@ -746,14 +853,9 @@ impl PacketGateApp {
             &self.daemon_logs,
             format!("clear limits requested for interface {interface}"),
         );
-        match platform::clear_interface_rate_limit(&interface) {
+        match platform::clear_interface_rate_limit(interface) {
             Ok(()) => {
-                self.config
-                    .policies
-                    .retain(|policy| policy.interface.as_deref() != Some(interface.as_str()));
-                if self.config.policies.is_empty() {
-                    self.last_rate_limit_config_path = None;
-                }
+                self.remove_interface_policies(interface);
                 self.message = format!("cleared Packet Gate rules on {interface}");
             }
             Err(error) => {
@@ -762,10 +864,19 @@ impl PacketGateApp {
                     format!("failed to clear limits on {interface}: {error}"),
                 );
                 self.message = format!(
-                    "failed to clear limits on {interface}: {error}; copy the unblock command and run it with {}",
+                    "failed to clear limits on {interface}: {error}; copy the undo command and run it with {}",
                     privilege_label()
                 );
             }
+        }
+    }
+
+    fn remove_interface_policies(&mut self, interface: &str) {
+        self.config
+            .policies
+            .retain(|policy| policy.interface.as_deref() != Some(interface));
+        if self.config.policies.is_empty() {
+            self.last_rate_limit_config_path = None;
         }
     }
 
@@ -805,7 +916,7 @@ impl PacketGateApp {
 
     fn copy_selected_application_clear_command(&mut self, context: &egui::Context) {
         let Some(application) = self.selected_application().cloned() else {
-            self.message = "click an application row before copying an unblock command".to_owned();
+            self.message = "click an application row before copying an undo command".to_owned();
             return;
         };
         self.copy_application_clear_command(context, &application);
@@ -824,7 +935,12 @@ impl PacketGateApp {
         };
 
         context.copy_text(privileged_clear_limits_command_text(&interface));
-        self.message = format!("privileged unblock command copied for {interface}");
+        self.message = format!("privileged undo command copied for {interface}");
+    }
+
+    fn copy_clear_command_for_interface(&mut self, context: &egui::Context, interface: &str) {
+        context.copy_text(privileged_clear_limits_command_text(interface));
+        self.message = format!("privileged undo command copied for {interface}");
     }
 
     fn copy_privileged_rate_limit_command(&mut self, context: &egui::Context) {
@@ -853,7 +969,7 @@ impl PacketGateApp {
         )?;
         let text = toml::to_string_pretty(&config)
             .map_err(|error| format!("failed to serialize rate-limit config: {error}"))?;
-        let path = std::env::temp_dir().join("packet-gate-ui-rate-limit.toml");
+        let path = generated_temp_config_path("packet-gate-ui-rate-limit");
         fs::write(&path, text).map_err(|error| {
             format!(
                 "failed to write rate-limit config '{}': {error}",
@@ -879,6 +995,7 @@ impl PacketGateApp {
         application: &ApplicationNetworkUsage,
         block: bool,
     ) -> Result<PathBuf, String> {
+        self.select_application(application);
         let draft = self.rate_limit_draft(block);
         let config = build_application_rate_limit_config(application, &draft)?;
         self.write_generated_config(config, "packet-gate-ui-app-rate-limit.toml")
@@ -888,6 +1005,7 @@ impl PacketGateApp {
         &mut self,
         application: &ApplicationNetworkUsage,
     ) -> Result<PathBuf, String> {
+        self.select_application(application);
         let draft = self.rate_limit_draft(false);
         let config = build_application_allowlist_config(application, &draft)?;
         self.write_generated_config(config, "packet-gate-ui-app-allowlist.toml")
@@ -913,7 +1031,7 @@ impl PacketGateApp {
     ) -> Result<PathBuf, String> {
         let text = toml::to_string_pretty(&config)
             .map_err(|error| format!("failed to serialize rate-limit config: {error}"))?;
-        let path = std::env::temp_dir().join(filename);
+        let path = generated_temp_config_path(filename);
         fs::write(&path, text).map_err(|error| {
             format!(
                 "failed to write rate-limit config '{}': {error}",
@@ -960,6 +1078,28 @@ impl PacketGateApp {
                 metric(column, label, value);
             }
         });
+    }
+
+    fn show_monitoring_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut self.monitoring_tab,
+                MonitoringTab::Applications,
+                "Applications",
+            );
+            ui.selectable_value(
+                &mut self.monitoring_tab,
+                MonitoringTab::Interfaces,
+                "Interfaces",
+            );
+        });
+        ui.separator();
+        ui.add_space(8.0);
+
+        match self.monitoring_tab {
+            MonitoringTab::Applications => self.show_applications(ui),
+            MonitoringTab::Interfaces => self.show_interfaces(ui),
+        }
     }
 
     fn show_interfaces(&self, ui: &mut egui::Ui) {
@@ -1031,7 +1171,15 @@ impl PacketGateApp {
         egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("applications")
                 .striped(true)
-                .num_columns(10)
+                .num_columns(application_grid_column_count(
+                    self.show_application_type_column,
+                    self.show_application_download_column,
+                    self.show_application_upload_column,
+                    self.show_application_current_column,
+                    self.show_application_total_column,
+                    self.show_application_sockets_column,
+                    self.show_application_pids_column,
+                ))
                 .spacing([18.0, 8.0])
                 .show(ui, |ui| {
                     sort_header(
@@ -1041,50 +1189,70 @@ impl PacketGateApp {
                         &mut self.sort_column,
                         &mut self.sort_descending,
                     );
-                    ui.strong("Rule");
                     sort_header(
                         ui,
-                        "Type",
-                        SortColumn::Kind,
+                        "Rule",
+                        SortColumn::Rule,
                         &mut self.sort_column,
                         &mut self.sort_descending,
                     );
-                    sort_header(
-                        ui,
-                        "Down",
-                        SortColumn::Download,
-                        &mut self.sort_column,
-                        &mut self.sort_descending,
-                    );
-                    sort_header(
-                        ui,
-                        "Up",
-                        SortColumn::Upload,
-                        &mut self.sort_column,
-                        &mut self.sort_descending,
-                    );
-                    sort_header(
-                        ui,
-                        "Current",
-                        SortColumn::Current,
-                        &mut self.sort_column,
-                        &mut self.sort_descending,
-                    );
-                    sort_header(
-                        ui,
-                        "Total",
-                        SortColumn::Total,
-                        &mut self.sort_column,
-                        &mut self.sort_descending,
-                    );
-                    sort_header(
-                        ui,
-                        "Sockets",
-                        SortColumn::Sockets,
-                        &mut self.sort_column,
-                        &mut self.sort_descending,
-                    );
-                    ui.strong("PIDs");
+                    if self.show_application_type_column {
+                        sort_header(
+                            ui,
+                            "Type",
+                            SortColumn::Kind,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_download_column {
+                        sort_header(
+                            ui,
+                            "Down",
+                            SortColumn::Download,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_upload_column {
+                        sort_header(
+                            ui,
+                            "Up",
+                            SortColumn::Upload,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_current_column {
+                        sort_header(
+                            ui,
+                            "Current",
+                            SortColumn::Current,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_total_column {
+                        sort_header(
+                            ui,
+                            "Total",
+                            SortColumn::Total,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_sockets_column {
+                        sort_header(
+                            ui,
+                            "Sockets",
+                            SortColumn::Sockets,
+                            &mut self.sort_column,
+                            &mut self.sort_descending,
+                        );
+                    }
+                    if self.show_application_pids_column {
+                        ui.strong("PIDs");
+                    }
                     ui.strong("Actions");
                     ui.end_row();
 
@@ -1096,43 +1264,60 @@ impl PacketGateApp {
                             .as_deref()
                             .is_some_and(|selected| selected == identity.as_str());
                         if ui.selectable_label(selected, &application.name).clicked() {
-                            self.selected_application_id = Some(identity.clone());
+                            self.select_application(application);
                         }
                         let indicator = self.application_policy_indicator(application);
                         policy_state_badge(ui, &indicator);
-                        ui.monospace(application.program_kind.to_string());
-                        ui.monospace(format_application_rate(
-                            application.download_bps,
-                            metering_available,
-                        ));
-                        ui.monospace(format_application_rate(
-                            application.upload_bps,
-                            metering_available,
-                        ));
-                        ui.add(usage_bar(
-                            progress_fraction(application_activity_value(application), max_current),
-                            &format_application_usage(application, metering_available),
-                        ));
-                        ui.add(usage_bar(
-                            progress_fraction(application_total_bytes(application), max_total),
-                            &format_application_total(application, metering_available),
-                        ));
-                        ui.monospace(application.active_sockets.to_string());
-                        ui.monospace(format_pids(&application.pids));
+                        if self.show_application_type_column {
+                            ui.monospace(application.program_kind.to_string());
+                        }
+                        if self.show_application_download_column {
+                            ui.monospace(format_application_rate(
+                                application.download_bps,
+                                metering_available,
+                            ));
+                        }
+                        if self.show_application_upload_column {
+                            ui.monospace(format_application_rate(
+                                application.upload_bps,
+                                metering_available,
+                            ));
+                        }
+                        if self.show_application_current_column {
+                            ui.add(usage_bar(
+                                progress_fraction(
+                                    application_activity_value(application),
+                                    max_current,
+                                ),
+                                &format_application_usage(application, metering_available),
+                            ));
+                        }
+                        if self.show_application_total_column {
+                            ui.add(usage_bar(
+                                progress_fraction(application_total_bytes(application), max_total),
+                                &format_application_total(application, metering_available),
+                            ));
+                        }
+                        if self.show_application_sockets_column {
+                            ui.monospace(application.active_sockets.to_string());
+                        }
+                        if self.show_application_pids_column {
+                            ui.monospace(format_pids(&application.pids));
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .small_button("Limit")
                                 .on_hover_text("Limit this application's network traffic.")
                                 .clicked()
                             {
-                                self.apply_application_limit(application, false);
+                                self.apply_application_limit(ui.ctx(), application, false);
                             }
                             if ui
                                 .small_button("Block")
                                 .on_hover_text("Block this application's network traffic.")
                                 .clicked()
                             {
-                                self.apply_application_limit(application, true);
+                                self.apply_application_limit(ui.ctx(), application, true);
                             }
                             if ui
                                 .small_button("Only")
@@ -1141,19 +1326,19 @@ impl PacketGateApp {
                                 )
                                 .clicked()
                             {
-                                self.apply_application_allowlist(application);
+                                self.apply_application_allowlist(ui.ctx(), application);
                             }
                             if ui
                                 .add_enabled(
                                     indicator.state != ApplicationPolicyState::None,
-                                    egui::Button::new("Unblock"),
+                                    egui::Button::new("Undo"),
                                 )
                                 .on_hover_text(
-                                    "Clear Packet Gate rules on this app's target interface.",
+                                    "Remove Packet Gate rules from this app's target interface.",
                                 )
                                 .clicked()
                             {
-                                self.unblock_application(application);
+                                self.undo_application_rule(ui.ctx(), application);
                             }
                         });
                         ui.end_row();
@@ -1178,6 +1363,63 @@ impl PacketGateApp {
                 .on_hover_text(
                     "System process visibility and per-app speeds may require elevated privileges.",
                 );
+            ui.label(egui::RichText::new("Rules").weak());
+            egui::ComboBox::from_id_salt("application_rule_filter")
+                .selected_text(self.rule_filter.label())
+                .show_ui(ui, |ui| {
+                    for filter in ApplicationRuleFilter::ALL {
+                        ui.selectable_value(&mut self.rule_filter, filter, filter.label());
+                    }
+                });
+            ui.separator();
+            ui.label(egui::RichText::new("Columns").weak());
+            let mut reset_sort = false;
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_type_column,
+                "Type",
+                self.sort_column,
+                SortColumn::Kind,
+            );
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_download_column,
+                "Down",
+                self.sort_column,
+                SortColumn::Download,
+            );
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_upload_column,
+                "Up",
+                self.sort_column,
+                SortColumn::Upload,
+            );
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_current_column,
+                "Current",
+                self.sort_column,
+                SortColumn::Current,
+            );
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_total_column,
+                "Total",
+                self.sort_column,
+                SortColumn::Total,
+            );
+            reset_sort |= column_visibility_checkbox(
+                ui,
+                &mut self.show_application_sockets_column,
+                "Sockets",
+                self.sort_column,
+                SortColumn::Sockets,
+            );
+            ui.checkbox(&mut self.show_application_pids_column, "PIDs");
+            if reset_sort {
+                self.reset_application_sort_to_visible_column();
+            }
         });
         ui.add_space(8.0);
     }
@@ -1190,9 +1432,13 @@ impl PacketGateApp {
             .iter()
             .filter(|application| self.kind_visible(application.program_kind))
             .filter(|application| application_matches_query(application, &query))
+            .filter(|application| {
+                self.rule_filter
+                    .matches(self.application_policy_indicator(application).state)
+            })
             .collect::<Vec<_>>();
 
-        applications.sort_by(|left, right| compare_applications(left, right, self.sort_column));
+        applications.sort_by(|left, right| self.compare_application_rows(left, right));
         if self.sort_descending {
             applications.reverse();
         }
@@ -1209,6 +1455,38 @@ impl PacketGateApp {
 
     fn system_filter_needs_privilege(&self) -> bool {
         self.snapshot.requires_elevation || !self.snapshot.packet_metering_available
+    }
+
+    fn compare_application_rows(
+        &self,
+        left: &ApplicationNetworkUsage,
+        right: &ApplicationNetworkUsage,
+    ) -> Ordering {
+        let ordering = match self.sort_column {
+            SortColumn::Rule => rule_sort_rank(self.application_policy_indicator(left).state).cmp(
+                &rule_sort_rank(self.application_policy_indicator(right).state),
+            ),
+            column => compare_applications(left, right, column),
+        };
+
+        ordering.then_with(|| left.name.cmp(&right.name))
+    }
+
+    fn reset_application_sort_to_visible_column(&mut self) {
+        self.sort_column = if self.show_application_current_column {
+            SortColumn::Current
+        } else if self.show_application_total_column {
+            SortColumn::Total
+        } else if self.show_application_download_column {
+            SortColumn::Download
+        } else if self.show_application_upload_column {
+            SortColumn::Upload
+        } else if self.show_application_type_column {
+            SortColumn::Kind
+        } else {
+            SortColumn::Rule
+        };
+        self.sort_descending = true;
     }
 
     fn application_policy_indicator(
@@ -1335,14 +1613,60 @@ impl InterfaceRate {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MonitoringTab {
+    Applications,
+    Interfaces,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SortColumn {
     Name,
+    Rule,
     Kind,
     Download,
     Upload,
     Current,
     Total,
     Sockets,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicationRuleFilter {
+    All,
+    None,
+    Allowed,
+    Limited,
+    Blocked,
+}
+
+impl ApplicationRuleFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::None,
+        Self::Allowed,
+        Self::Limited,
+        Self::Blocked,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All rules",
+            Self::None => "No rule",
+            Self::Allowed => "Allowed",
+            Self::Limited => "Limited",
+            Self::Blocked => "Blocked",
+        }
+    }
+
+    fn matches(self, state: ApplicationPolicyState) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => state == ApplicationPolicyState::None,
+            Self::Allowed => state == ApplicationPolicyState::Allowed,
+            Self::Limited => state == ApplicationPolicyState::Limited,
+            Self::Blocked => state == ApplicationPolicyState::Blocked,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1384,6 +1708,28 @@ fn zero_interface_rates(interfaces: &[InterfaceCounters]) -> Vec<InterfaceRate> 
             total_bytes: interface.rx_bytes + interface.tx_bytes,
         })
         .collect()
+}
+
+fn preferred_rate_limit_interface(interfaces: &[InterfaceCounters]) -> String {
+    interfaces
+        .iter()
+        .find(|interface| {
+            !is_loopback_interface(&interface.name)
+                && interface.rx_bytes.saturating_add(interface.tx_bytes) > 0
+        })
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|interface| !is_loopback_interface(&interface.name))
+        })
+        .or_else(|| interfaces.first())
+        .map(|interface| interface.name.clone())
+        .unwrap_or_default()
+}
+
+fn is_loopback_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "lo" || name.starts_with("lo:") || name.contains("loopback")
 }
 
 fn calculate_interface_rates(
@@ -1523,6 +1869,43 @@ fn append_daemon_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
             let _removed = logs.pop_front();
         }
     }
+}
+
+fn show_log_body(
+    ui: &mut egui::Ui,
+    logs_text: &str,
+    max_height: Option<f32>,
+    id_salt: &'static str,
+) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(18, 21, 23))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 69)))
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let scroll_height = max_height.unwrap_or_else(|| ui.available_height().max(180.0));
+            egui::ScrollArea::both()
+                .id_salt(id_salt)
+                .max_height(scroll_height)
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if logs_text.is_empty() {
+                        ui.label(egui::RichText::new("no daemon logs yet").weak());
+                    } else {
+                        let mut log_view = logs_text;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut log_view)
+                                .id_salt(id_salt)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .cursor_at_end(false)
+                                .background_color(egui::Color32::TRANSPARENT),
+                        );
+                    }
+                });
+        });
 }
 
 fn build_interface_rate_limit_config(
@@ -1707,6 +2090,11 @@ fn mbps_to_bps(label: &str, mbps: f64) -> Result<u64, String> {
     Ok(bps as u64)
 }
 
+fn generated_temp_config_path(name: &str) -> PathBuf {
+    let name = name.trim_end_matches(".toml");
+    std::env::temp_dir().join(format!("{name}-{}.toml", std::process::id()))
+}
+
 fn sort_header(
     ui: &mut egui::Ui,
     text: &str,
@@ -1737,6 +2125,7 @@ fn compare_applications(
 ) -> Ordering {
     match column {
         SortColumn::Name => left.name.cmp(&right.name),
+        SortColumn::Rule => Ordering::Equal,
         SortColumn::Kind => left
             .program_kind
             .to_string()
@@ -1756,8 +2145,21 @@ fn compare_applications(
     .then_with(|| left.name.cmp(&right.name))
 }
 
+fn rule_sort_rank(state: ApplicationPolicyState) -> u8 {
+    match state {
+        ApplicationPolicyState::None => 0,
+        ApplicationPolicyState::Allowed => 1,
+        ApplicationPolicyState::Limited => 2,
+        ApplicationPolicyState::Blocked => 3,
+    }
+}
+
 fn compare_option_u64(left: Option<u64>, right: Option<u64>) -> Ordering {
     left.unwrap_or(0).cmp(&right.unwrap_or(0))
+}
+
+fn sidebar_button_width(ui: &egui::Ui) -> f32 {
+    ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(80.0)
 }
 
 fn apply_pretty_style(context: &egui::Context) {
@@ -1852,6 +2254,34 @@ fn application_activity_value(application: &ApplicationNetworkUsage) -> u64 {
     application_total_bps(application).unwrap_or(application.active_sockets as u64)
 }
 
+fn application_grid_column_count(
+    show_type: bool,
+    show_download: bool,
+    show_upload: bool,
+    show_current: bool,
+    show_total: bool,
+    show_sockets: bool,
+    show_pids: bool,
+) -> usize {
+    3 + usize::from(show_type)
+        + usize::from(show_download)
+        + usize::from(show_upload)
+        + usize::from(show_current)
+        + usize::from(show_total)
+        + usize::from(show_sockets)
+        + usize::from(show_pids)
+}
+
+fn column_visibility_checkbox(
+    ui: &mut egui::Ui,
+    visible: &mut bool,
+    label: &str,
+    active_sort_column: SortColumn,
+    column: SortColumn,
+) -> bool {
+    ui.checkbox(visible, label).changed() && !*visible && active_sort_column == column
+}
+
 fn format_application_rate(value: Option<u64>, metering_available: bool) -> String {
     if metering_available {
         value.map(format_rate).unwrap_or_else(|| format_rate(0))
@@ -1890,6 +2320,23 @@ fn application_identity(application: &ApplicationNetworkUsage) -> String {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| format!("{}:{}", application.program_kind, application.name))
+}
+
+fn preferred_application_interface(application: &ApplicationNetworkUsage) -> Option<&str> {
+    application
+        .interfaces
+        .iter()
+        .find(|interface| !is_loopback_interface(interface))
+        .or_else(|| application.interfaces.first())
+        .map(String::as_str)
+}
+
+fn application_interfaces_text(application: &ApplicationNetworkUsage) -> String {
+    if application.interfaces.is_empty() {
+        "unknown".to_owned()
+    } else {
+        application.interfaces.join(", ")
+    }
 }
 
 fn application_matches_query(application: &ApplicationNetworkUsage, query: &str) -> bool {
@@ -2258,18 +2705,44 @@ fn privilege_label() -> &'static str {
     }
 }
 
+fn can_apply_rate_limits_directly() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_effective_uid() == Some(0)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_effective_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|uid| uid.parse::<u32>().ok())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{path::PathBuf, time::Duration};
 
-    use crate::core::{ApplicationNetworkUsage, InterfaceCounters, ProgramKind, Protocol};
+    use crate::core::{
+        ApplicationNetworkUsage, InterfaceCounters, ProgramKind, Protocol, RateLimitPolicy,
+    };
 
     use super::{
-        RateLimitDraft, application_activity_value, build_application_allowlist_config,
-        build_application_rate_limit_config, build_interface_rate_limit_config,
-        calculate_application_rates, calculate_interface_rates, format_application_total,
-        format_application_usage, format_bytes, format_rate, mbps_to_bps,
-        merge_application_history, privilege_label,
+        ApplicationRuleFilter, PacketGateApp, RateLimitDraft, SortColumn,
+        application_activity_value, application_grid_column_count,
+        build_application_allowlist_config, build_application_rate_limit_config,
+        build_interface_rate_limit_config, calculate_application_rates, calculate_interface_rates,
+        format_application_total, format_application_usage, format_bytes, format_rate, mbps_to_bps,
+        merge_application_history, preferred_application_interface, preferred_rate_limit_interface,
+        privilege_label,
     };
 
     #[test]
@@ -2277,6 +2750,43 @@ mod tests {
         assert_eq!(format_rate(512), "512 B/s");
         assert_eq!(format_rate(2048), "2.0 KB/s");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn application_grid_counts_visible_columns() {
+        assert_eq!(
+            application_grid_column_count(true, true, true, true, true, false, false),
+            8
+        );
+        assert_eq!(
+            application_grid_column_count(true, true, true, true, true, true, true),
+            10
+        );
+        assert_eq!(
+            application_grid_column_count(false, false, false, false, false, false, false),
+            3
+        );
+    }
+
+    #[test]
+    fn hidden_active_column_resets_application_sort() {
+        let mut app = PacketGateApp::default();
+        app.sort_column = SortColumn::Download;
+        app.show_application_download_column = false;
+
+        app.reset_application_sort_to_visible_column();
+
+        assert_eq!(app.sort_column, SortColumn::Current);
+        assert!(app.sort_descending);
+
+        app.show_application_current_column = false;
+        app.show_application_total_column = false;
+        app.show_application_upload_column = false;
+        app.show_application_type_column = false;
+
+        app.reset_application_sort_to_visible_column();
+
+        assert_eq!(app.sort_column, SortColumn::Rule);
     }
 
     #[test]
@@ -2299,12 +2809,31 @@ mod tests {
     }
 
     #[test]
+    fn prefers_non_loopback_rate_limit_interface() {
+        let interfaces = vec![
+            InterfaceCounters {
+                name: "lo".to_owned(),
+                rx_bytes: 10_000,
+                tx_bytes: 10_000,
+            },
+            InterfaceCounters {
+                name: "wlan0".to_owned(),
+                rx_bytes: 1,
+                tx_bytes: 0,
+            },
+        ];
+
+        assert_eq!(preferred_rate_limit_interface(&interfaces), "wlan0");
+    }
+
+    #[test]
     fn application_current_needs_privileged_metering_without_rates() {
         let application = ApplicationNetworkUsage {
             name: "waterfox-g".to_owned(),
             program_kind: ProgramKind::User,
             pids: vec![1234],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 3,
             download_bytes: 0,
             upload_bytes: 0,
@@ -2320,12 +2849,116 @@ mod tests {
     }
 
     #[test]
+    fn app_rule_uses_application_interface_when_known() {
+        let application = ApplicationNetworkUsage {
+            name: "net-test".to_owned(),
+            program_kind: ProgramKind::User,
+            pids: vec![1234],
+            app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
+            active_sockets: 1,
+            download_bytes: 0,
+            upload_bytes: 0,
+            download_bps: None,
+            upload_bps: None,
+        };
+        let mut app = PacketGateApp::default();
+        app.rate_limit_interface = "lo".to_owned();
+
+        app.write_application_config(&application, true)
+            .expect("config should be written");
+
+        assert_eq!(preferred_application_interface(&application), Some("wlan0"));
+        assert_eq!(app.config.policies[0].interface.as_deref(), Some("wlan0"));
+    }
+
+    #[test]
+    fn remove_interface_policies_keeps_unrelated_rules() {
+        let mut app = PacketGateApp::default();
+        app.config.policies = vec![
+            test_policy("wlan0", "wifi limit"),
+            test_policy("eth0", "ethernet limit"),
+        ];
+        app.last_rate_limit_config_path = Some(PathBuf::from("/tmp/packet-gate-test.toml"));
+
+        app.remove_interface_policies("wlan0");
+
+        assert_eq!(app.config.policies.len(), 1);
+        assert_eq!(app.config.policies[0].interface.as_deref(), Some("eth0"));
+        assert!(app.last_rate_limit_config_path.is_some());
+
+        app.remove_interface_policies("eth0");
+
+        assert!(app.config.policies.is_empty());
+        assert!(app.last_rate_limit_config_path.is_none());
+    }
+
+    #[test]
+    fn filters_applications_by_rule_state() {
+        let mut app = PacketGateApp::default();
+        app.snapshot.applications = vec![
+            test_application("browser"),
+            test_application("downloader"),
+            test_application("shell"),
+        ];
+        app.config.policies = vec![
+            test_app_policy("browser", ApplicationRuleFilter::Blocked),
+            test_app_policy("downloader", ApplicationRuleFilter::Limited),
+        ];
+        app.rule_filter = ApplicationRuleFilter::Blocked;
+
+        let names = app
+            .filtered_applications()
+            .into_iter()
+            .map(|application| application.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, ["browser"]);
+
+        app.rule_filter = ApplicationRuleFilter::None;
+        let names = app
+            .filtered_applications()
+            .into_iter()
+            .map(|application| application.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, ["shell"]);
+    }
+
+    #[test]
+    fn sorts_applications_by_rule_state() {
+        let mut app = PacketGateApp::default();
+        app.snapshot.applications = vec![
+            test_application("plain"),
+            test_application("allowed"),
+            test_application("limited"),
+            test_application("blocked"),
+        ];
+        app.config.policies = vec![
+            test_app_policy("allowed", ApplicationRuleFilter::Allowed),
+            test_app_policy("limited", ApplicationRuleFilter::Limited),
+            test_app_policy("blocked", ApplicationRuleFilter::Blocked),
+        ];
+        app.sort_column = SortColumn::Rule;
+        app.sort_descending = true;
+
+        let names = app
+            .filtered_applications()
+            .into_iter()
+            .map(|application| application.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(names, ["blocked", "limited", "allowed", "plain"]);
+    }
+
+    #[test]
     fn calculates_application_rates_from_totals() {
         let previous = vec![ApplicationNetworkUsage {
             name: "waterfox-g".to_owned(),
             program_kind: ProgramKind::User,
             pids: vec![1234],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 2,
             download_bytes: 1_000,
             upload_bytes: 200,
@@ -2337,6 +2970,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![1234],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 2,
             download_bytes: 5_000,
             upload_bytes: 1_200,
@@ -2376,6 +3010,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![1234],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 2,
             download_bytes: 0,
             upload_bytes: 0,
@@ -2410,6 +3045,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![1234],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 2,
             download_bytes: 0,
             upload_bytes: 0,
@@ -2454,6 +3090,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![4242],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 4,
             download_bytes: 8 * 1024 * 1024,
             upload_bytes: 512 * 1024,
@@ -2480,6 +3117,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![4242],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 4,
             download_bytes: 8 * 1024 * 1024,
             upload_bytes: 512 * 1024,
@@ -2491,6 +3129,7 @@ mod tests {
             program_kind: ProgramKind::User,
             pids: vec![4242],
             app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
             active_sockets: 1,
             download_bytes: 1024,
             upload_bytes: 128,
@@ -2505,5 +3144,54 @@ mod tests {
         assert_eq!(current[0].upload_bytes, 512 * 1024);
         assert_eq!(current[0].download_bps, Some(0));
         assert_eq!(current[0].upload_bps, Some(0));
+    }
+
+    fn test_policy(interface: &str, name: &str) -> RateLimitPolicy {
+        RateLimitPolicy {
+            name: name.to_owned(),
+            enabled: true,
+            block: false,
+            allow: false,
+            interface: Some(interface.to_owned()),
+            process_name: None,
+            app_path: None,
+            remote_ip: None,
+            remote_port: None,
+            protocol: Some(Protocol::Any),
+            download_bps: Some(1_000_000),
+            upload_bps: None,
+        }
+    }
+
+    fn test_application(name: &str) -> ApplicationNetworkUsage {
+        ApplicationNetworkUsage {
+            name: name.to_owned(),
+            program_kind: ProgramKind::User,
+            pids: vec![1234],
+            app_path: None,
+            interfaces: vec!["wlan0".to_owned()],
+            active_sockets: 1,
+            download_bytes: 0,
+            upload_bytes: 0,
+            download_bps: None,
+            upload_bps: None,
+        }
+    }
+
+    fn test_app_policy(process_name: &str, rule: ApplicationRuleFilter) -> RateLimitPolicy {
+        RateLimitPolicy {
+            name: format!("{process_name} rule"),
+            enabled: true,
+            block: rule == ApplicationRuleFilter::Blocked,
+            allow: rule == ApplicationRuleFilter::Allowed,
+            interface: Some("wlan0".to_owned()),
+            process_name: Some(process_name.to_owned()),
+            app_path: None,
+            remote_ip: None,
+            remote_port: None,
+            protocol: Some(Protocol::Any),
+            download_bps: (rule == ApplicationRuleFilter::Limited).then_some(1_000_000),
+            upload_bps: None,
+        }
     }
 }
